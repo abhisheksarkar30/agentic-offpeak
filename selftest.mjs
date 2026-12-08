@@ -7,6 +7,14 @@ import { formatLocal, formatUtc, isPeak, nextTransition } from "./schedule.js";
 
 const at = (value) => new Date(value);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (condition, ms = 3000) => {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (condition()) return true;
+    await wait(10);
+  }
+  return false;
+};
 const mkdtemp = () => fs.mkdtempSync(path.join(os.tmpdir(), "offpeak-selftest-"));
 
 function readQueue(stateDir) {
@@ -99,7 +107,7 @@ process.env.OFFPEAK_TICK_MS = "25";
   process.env.OFFPEAK_NOW = "2026-11-23T10:05:00Z"; // Monday, off-peak
   const run = makeCtx(stateDir, sessions);
   const cleanup = await plugin.setup(run.ctx);
-  await wait(60); // let the load-time checkTransition finish
+  await until(() => fs.existsSync(path.join(stateDir, "state.json"))); // load-time checkTransition
 
   // Off-peak: a guarded prompt passes and nothing is queued.
   await run.hooks.prompt({ sessionID: "s-off", prompt: { text: "off peak" } });
@@ -159,7 +167,7 @@ process.env.OFFPEAK_TICK_MS = "25";
 
   // Off-peak arrives: the tick replays the queued prompt and empties the queue.
   process.env.OFFPEAK_NOW = "2026-11-23T04:00:05Z";
-  await wait(150);
+  await until(() => readQueue(stateDir).length === 0 && run.replayed.length === 1);
   assert.equal(readQueue(stateDir).length, 0, "the queue was not drained");
   assert.equal(run.replayed.length, 1, "the queued prompt was not replayed");
   const replay = run.replayed[0];
@@ -179,7 +187,7 @@ process.env.OFFPEAK_TICK_MS = "25";
   process.env.OFFPEAK_NOW = "2026-11-23T02:00:00Z";
   const run = makeCtx(stateDir, sessions, { onPeak: "block" });
   const cleanup = await plugin.setup(run.ctx);
-  await wait(60);
+  await until(() => fs.existsSync(path.join(stateDir, "state.json")));
 
   await assert.rejects(
     () => run.hooks.prompt({ sessionID: "s-peak", prompt: { text: "blocked" } }),
@@ -202,7 +210,7 @@ process.env.OFFPEAK_TICK_MS = "25";
   process.env.OFFPEAK_NOW = "2026-11-23T02:00:00Z";
   const run = makeCtx(stateDir, sessions, { blockTools: true });
   const cleanup = await plugin.setup(run.ctx);
-  await wait(60);
+  await until(() => fs.existsSync(path.join(stateDir, "state.json")));
 
   assert.ok(run.hooks["execute.before"], "an explicit blockTools:true did not block tools");
   await assert.rejects(() => run.hooks["execute.before"]({ sessionID: "s-peak" }), /Paused:/);
@@ -232,7 +240,7 @@ process.env.OFFPEAK_TICK_MS = "25";
   process.env.OFFPEAK_NOW = "2026-11-23T10:05:00Z"; // off-peak on load
   const run = makeCtx(stateDir, sessions);
   const cleanup = await plugin.setup(run.ctx);
-  await wait(120);
+  await until(() => run.replayed.length === 1);
   assert.equal(run.replayed.length, 1, "a persisted queue did not replay after a restart");
   assert.equal(run.replayed[0].text, "queued before restart");
   assert.equal(readQueue(stateDir).length, 0, "the persisted queue was not cleared");
@@ -260,7 +268,7 @@ process.env.OFFPEAK_TICK_MS = "25";
   process.env.OFFPEAK_NOW = "2026-11-23T10:05:00Z";
   const run = makeCtx(stateDir, sessions);
   const cleanup = await plugin.setup(run.ctx);
-  await wait(120);
+  await until(() => readQueue(stateDir).length === 0);
   assert.equal(run.replayed.length, 0, "a stale prompt was replayed");
   assert.equal(readQueue(stateDir).length, 0, "a stale prompt stayed in the queue");
   cleanup();

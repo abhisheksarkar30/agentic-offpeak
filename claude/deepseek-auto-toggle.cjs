@@ -22,7 +22,8 @@
 // block and apiKeyHelper are cleared, because the toggle cannot tell which keys
 // are ours. A route that cannot be verified (missing/invalid overlay, no declared
 // base URL, or an unresolved ${VAR}) is never trusted as Pro: at peak the
-// overlay-owned keys and credential slots are removed and the hook says so.
+// overlay-owned keys, the bearer token and any overlay-owned apiKeyHelper are
+// removed and the hook says so.
 //
 // Only affects the *next* Claude Code launch: env vars are read once at
 // process startup, so the running session is never changed by this hook.
@@ -330,9 +331,9 @@ function main() {
     else delete settings.env;
     for (const key of Object.keys(ownedSettings)) delete settings[key];
     if (current === "unverifiable") {
-      note = ` (the DeepSeek route could not be verified: ${deepseekEnvPath} declares no concrete ANTHROPIC_BASE_URL (missing or an unresolved placeholder), so the overlay-owned keys and credential slots were removed to avoid 2x peak billing${routeLeftInPlace ? "; the installed route itself was left in place" : ""})`;
+      note = ` (the DeepSeek route could not be verified: ${deepseekEnvPath} declares no concrete ANTHROPIC_BASE_URL (missing or an unresolved placeholder), so the overlay-owned keys and the bearer token (and any overlay-owned apiKeyHelper) were removed to avoid 2x peak billing${routeLeftInPlace ? "; the installed route itself was left in place" : ""})`;
     } else if (routeLeftInPlace) {
-      note = ` (${deepseekEnvPath} does not declare an ANTHROPIC_BASE_URL, so the installed route was left in place; the overlay-owned keys and credential slots were removed, but the next launch still uses that route)`;
+      note = ` (${deepseekEnvPath} does not declare an ANTHROPIC_BASE_URL, so the installed route was left in place; the overlay-owned keys and the bearer token (and any overlay-owned apiKeyHelper) were removed, but the next launch still uses that route)`;
     }
   }
 
@@ -344,7 +345,7 @@ function main() {
     desired === "deepseek"
       ? "Provider switched to DeepSeek for the next Claude Code launch"
       : routeLeftInPlace
-        ? "Overlay-owned keys and credential slots were removed for the next Claude Code launch, but the installed base URL was left in place because the overlay does not declare one"
+        ? "Overlay-owned keys and the bearer token (plus any overlay-owned apiKeyHelper) were removed for the next Claude Code launch, but the installed base URL was left in place because the overlay does not declare one"
         : "Provider switched to Claude Pro for the next Claude Code launch";
   console.log(
     JSON.stringify({

@@ -8,7 +8,8 @@ One repository for DeepSeek peak-pricing behaviour, across Claude Code and OpenC
   has no typed prompt-replay API, so this adapter is block-only.
 - **Claude Code provider auto-toggle** — a `SessionStart` hook moves the machine between DeepSeek
   and a Claude Pro subscription by schedule, so peak hours are never billed at 2x.
-- Both surfaces post a desktop notification on every peak <-> off-peak transition.
+- Notifications are platform-specific: OpenCode uses `osascript`/`notify-send` (macOS/Linux); the
+  Claude Code side ships a Windows toast. Windows OpenCode has no toast yet.
 
 This repository owns the peak-pricing policy for both adapters. It does not depend on, import from,
 or vendor any other agentic repository.
@@ -49,7 +50,7 @@ Each surface asks a different question, and an unknown answer diverges on purpos
 | Surface | Rule | Unknown session |
 | --- | --- | --- |
 | Claude Code prompt guard | `ANTHROPIC_BASE_URL` contains `deepseek`, or equals exactly what `~/.claude/.deepseek-env.json` declares (a literal value — it does not resolve `${VAR}`, see Notes) | passes — the guard **fails open**, so a non-DeepSeek route is never blocked |
-| Claude Code provider toggle | `ANTHROPIC_BASE_URL` contains `deepseek`, or equals exactly what `~/.claude/.deepseek-env.json` declares after resolving `${VAR}` placeholders | a route it cannot verify (`unverifiable`: missing/invalid overlay, no declared base URL, or an unresolved placeholder) is never trusted as Pro — at peak it removes the overlay-owned keys and clears the credential slots, and says so; off-peak it declines the switch and leaves the current route in place |
+| Claude Code provider toggle | `ANTHROPIC_BASE_URL` contains `deepseek`, or equals exactly what `~/.claude/.deepseek-env.json` declares after resolving `${VAR}` placeholders | a route it cannot verify (`unverifiable`: missing/invalid overlay, no declared base URL, or an unresolved placeholder) is never trusted as Pro — at peak it removes the overlay-owned keys and the bearer token (plus any overlay-owned `apiKeyHelper`), and says so; off-peak it declines the switch and leaves the current route in place |
 | OpenCode plugin | any provider in the session's parent chain is in `providers` (default `["deepseek","opencode-go"]`); an empty `providers` guards every provider, and a chain with no resolvable provider is guarded (fail closed) | an unknown session is **rejected** (fails closed — never queued); a resolvable top-level session whose provider is unknown is **queued** in `continue` mode and **rejected** in `block` mode — an unresolved provider may still be billed |
 
 `.provider-override` is matched case-insensitively on both sides, and both hooks follow
@@ -100,8 +101,8 @@ schedule:
   declares no `ANTHROPIC_BASE_URL`, that route is not the toggle's to remove, so the installed base
   URL is left in place and the hook says so instead of claiming a switch it did not make. For a
   route the overlay cannot verify (no declared base URL, an unresolved `${VAR}`, or a
-  missing/invalid overlay), the peak run removes the overlay-owned keys and credential slots and
-  reports it, per the detection table above.
+  missing/invalid overlay), the peak run removes the overlay-owned keys and the bearer token
+  (plus any overlay-owned `apiKeyHelper`) and reports it, per the detection table above.
 - **Off-peak** — that overlay is restored, so the next launch uses DeepSeek. Restoration is
   per-key: an overlay key that is absent from `settings.json` is installed even when the installed
   route already points at DeepSeek (e.g. a key you added to the overlay after the first run, or a
@@ -173,8 +174,8 @@ plaintext. Three pieces:
    leaves a session on DeepSeek through the window. This includes the overlay's own
    `ANTHROPIC_BASE_URL`: when that declaration is an unresolved `${VAR}`, or the overlay does not
    declare one at all, a proxy-fronted route cannot be recognized, so the peak run still removes
-   the overlay-owned keys and clears the credential slots, and says the route could not be
-   verified — it is never silently trusted as Claude Pro.
+   the overlay-owned keys and the bearer token (plus any overlay-owned `apiKeyHelper`), and says
+   the route could not be verified — it is never silently trusted as Claude Pro.
 
 4. `~/.claude/.provider-override` pins the choice regardless of schedule — `deepseek` or `pro`.
    Any other content (including `auto`, the default, or a missing file) follows the schedule.
@@ -230,7 +231,7 @@ where you copied `deepseek-key.ps1`, and the absolute `apiKeyHelper` path inside
   that happens while already off-peak drains a queue left by a previous run. One notification per
   transition; the off-peak one reports how many prompts resumed.
 - **Subagents** — a child prompt or tool call at peak is refused, never queued: replaying a
-  subagent dispatch without its conductor is unsafe. The whole session chain is checked, so a
+  subagent dispatch without its conductor is unsafe. The session chain is checked (up to 8 levels), so a
   local-model worker under a DeepSeek conductor is still guarded.
 
 ## Replay semantics and limits

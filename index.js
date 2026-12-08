@@ -17,7 +17,7 @@
 //   queueMaxAgeMin  drop queued prompts older than this many minutes (default 720 = 12h)
 //   notify      desktop notifications (default true)
 //   sound       macOS notification sound (default "Glass"; "" for silent)
-//   stateDir    where state.json, queue.json and offpeak.log live
+//   stateDir    where state.json, queue.json, queue.lock and offpeak.log live
 //               (default: "offpeak" under the user's ~/.config/opencode; a supplied
 //               path is used verbatim and must be absolute -- "~" is not expanded)
 //   log         write offpeak.log (default true)
@@ -454,7 +454,7 @@ export default {
 
     const blockReason = (next) =>
       `Paused: DeepSeek peak pricing is active (${PEAK_TEXT}), where API rates are 2x off-peak. ` +
-      `This session resumes at ${formatUtc(next)} (${formatLocal(next)}). ` +
+      `Blocking ends at ${formatUtc(next)} (${formatLocal(next)}). ` +
       `Set OPENCODE_OFFPEAK_DISABLE=1 to override.`;
 
     const queueReason = (next) =>
