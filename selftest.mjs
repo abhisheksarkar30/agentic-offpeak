@@ -1,0 +1,266 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import plugin from "./index.js";
+import { formatLocal, formatUtc, isPeak, nextTransition } from "./schedule.js";
+
+const at = (value) => new Date(value);
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const mkdtemp = () => fs.mkdtempSync(path.join(os.tmpdir(), "offpeak-selftest-"));
+
+function readQueue(stateDir) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(stateDir, "queue.json"), "utf8"));
+    const entries = Array.isArray(parsed) ? parsed : parsed?.entries;
+    return Array.isArray(entries) ? entries : [];
+  } catch {
+    return [];
+  }
+}
+
+function makeCtx(stateDir, sessions, options = {}) {
+  const hooks = {};
+  const synthetic = [];
+  const replayed = [];
+  const ctx = {
+    options: { stateDir, notify: false, log: false, ...options },
+    session: {
+      hook: async (name, handler) => {
+        hooks[name] = handler;
+      },
+      get: async ({ sessionID }) => sessions[sessionID] || null,
+      synthetic: async (value) => {
+        synthetic.push(value);
+        return {};
+      },
+      prompt: async (value) => {
+        replayed.push(value);
+        return {};
+      },
+    },
+    tool: {
+      hook: async (name, handler) => {
+        hooks[name] = handler;
+      },
+    },
+  };
+  return { ctx, hooks, synthetic, replayed };
+}
+
+// ---------------------------------------------------------------- schedule
+
+// Weekday boundaries.
+assert.equal(isPeak(at("2026-11-23T00:59:00Z")), false, "before first window");
+assert.equal(isPeak(at("2026-11-23T01:00:00Z")), true, "first window start");
+assert.equal(isPeak(at("2026-11-23T03:59:59Z")), true, "inside first window");
+assert.equal(isPeak(at("2026-11-23T04:00:00Z")), false, "first window end");
+assert.equal(isPeak(at("2026-11-23T05:59:00Z")), false, "between windows");
+assert.equal(isPeak(at("2026-11-23T06:00:00Z")), true, "second window start");
+assert.equal(isPeak(at("2026-11-23T09:59:59Z")), true, "inside second window");
+assert.equal(isPeak(at("2026-11-23T10:00:00Z")), false, "second window end");
+
+// Weekends never peak, even inside a window hour.
+assert.equal(isPeak(at("2026-11-28T02:00:00Z")), false, "Saturday");
+assert.equal(isPeak(at("2026-11-29T07:00:00Z")), false, "Sunday");
+
+// Next boundary: forward only, never the boundary just passed.
+assert.equal(nextTransition(at("2026-11-23T00:30:00Z")).toISOString(), "2026-11-23T01:00:00.000Z");
+assert.equal(nextTransition(at("2026-11-23T01:00:00Z")).toISOString(), "2026-11-23T04:00:00.000Z");
+assert.equal(nextTransition(at("2026-11-23T03:59:00Z")).toISOString(), "2026-11-23T04:00:00.000Z");
+assert.equal(nextTransition(at("2026-11-23T10:00:00Z")).toISOString(), "2026-11-24T01:00:00.000Z");
+
+// Friday after the last window -> Monday 01:00, skipping the weekend.
+assert.equal(nextTransition(at("2026-11-27T10:00:00Z")).toISOString(), "2026-11-30T01:00:00.000Z");
+assert.equal(nextTransition(at("2026-11-28T12:00:00Z")).toISOString(), "2026-11-30T01:00:00.000Z");
+
+// Formatting stays explicit about UTC so a notification is never ambiguous.
+assert.match(formatUtc(at("2026-11-24T01:00:00Z")), /01:00 UTC$/);
+assert.ok(formatLocal(at("2026-11-24T01:00:00Z")).length > 0);
+
+// ---------------------------------------------------------------- fixtures
+
+const sessions = {
+  "s-off": { model: { providerID: "opencode-go" } },
+  "s-peak": { model: { providerID: "opencode-go" } },
+  "s-local": { model: { providerID: "mac" } },
+  // A subagent that runs a local model under a guarded conductor: the chain decides.
+  "s-child-mixed": { model: { providerID: "mac" }, parentID: "s-peak" },
+  // A subagent of a local session must keep working.
+  "s-child-local": { model: { providerID: "mac" }, parentID: "s-local" },
+};
+
+// A short tick so the transition is observable without waiting the real 20 s.
+process.env.OFFPEAK_TICK_MS = "25";
+
+// ------------------------------------------------- continue mode (default)
+{
+  const stateDir = mkdtemp();
+  process.env.OFFPEAK_NOW = "2026-11-23T10:05:00Z"; // Monday, off-peak
+  const run = makeCtx(stateDir, sessions);
+  const cleanup = await plugin.setup(run.ctx);
+  await wait(60); // let the load-time checkTransition finish
+
+  // Off-peak: a guarded prompt passes and nothing is queued.
+  await run.hooks.prompt({ sessionID: "s-off", prompt: { text: "off peak" } });
+  assert.equal(run.synthetic.length, 0, "off-peak prompt was blocked");
+  assert.equal(readQueue(stateDir).length, 0, "off-peak prompt was queued");
+
+  process.env.OFFPEAK_NOW = "2026-11-23T02:00:00Z"; // inside the first peak window
+  await assert.rejects(
+    () =>
+      run.hooks.prompt({
+        sessionID: "s-peak",
+        prompt: {
+          text: "do the thing",
+          files: [{ uri: "file:///project/a.txt" }],
+        },
+        metadata: { source: "selftest" },
+        delivery: "steer",
+      }),
+    /Queued:/,
+  );
+  assert.equal(readQueue(stateDir).length, 1, "peak prompt was not queued");
+  const queued = readQueue(stateDir)[0];
+  assert.equal(queued.text, "do the thing");
+  assert.deepEqual(queued.files, [{ uri: "file:///project/a.txt" }]);
+  assert.equal(queued.metadata.source, "selftest");
+  assert.match(run.synthetic.at(-1).text, /Queued by off-peak guard/);
+  assert.equal(run.synthetic.at(-1).resume, false, "queued notice resumed a turn at peak");
+
+  // The same prompt retried (clients retry on the error) is one queue entry, not two.
+  await assert.rejects(
+    () => run.hooks.prompt({ sessionID: "s-peak", prompt: { text: "do the thing" } }),
+    /Queued:/,
+  );
+  assert.equal(readQueue(stateDir).length, 1, "a retried prompt stacked a duplicate");
+
+  // A subagent dispatch is refused, never queued: replaying it without its conductor is unsafe.
+  await assert.rejects(
+    () => run.hooks.prompt({ sessionID: "s-child-mixed", prompt: { text: "child work" } }),
+    /Queued:|Paused:/,
+  );
+  assert.equal(readQueue(stateDir).length, 1, "a subagent prompt was queued");
+
+  // Local / unguarded providers keep working through peak.
+  await run.hooks.prompt({ sessionID: "s-local", prompt: { text: "local" } });
+  await run.hooks.prompt({ sessionID: "s-child-local", prompt: { text: "local child" } });
+  assert.equal(readQueue(stateDir).length, 1, "a local prompt was queued");
+
+  // continue mode does not block tools by default: an in-flight turn may finish.
+  assert.equal(run.hooks["execute.before"], undefined, "continue mode blocked tools by default");
+
+  // Off-peak arrives: the tick replays the queued prompt and empties the queue.
+  process.env.OFFPEAK_NOW = "2026-11-23T04:00:05Z";
+  await wait(150);
+  assert.equal(readQueue(stateDir).length, 0, "the queue was not drained");
+  assert.equal(run.replayed.length, 1, "the queued prompt was not replayed");
+  const replay = run.replayed[0];
+  assert.equal(replay.sessionID, "s-peak");
+  assert.equal(replay.text, "do the thing");
+  assert.deepEqual(replay.files, [{ uri: "file:///project/a.txt" }]);
+  assert.equal(replay.delivery, "queue", "replay should queue rather than steer");
+  assert.equal(replay.metadata.offpeakReplay, true, "replay is not marked, so it can requeue");
+
+  cleanup();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- block mode
+{
+  const stateDir = mkdtemp();
+  process.env.OFFPEAK_NOW = "2026-11-23T02:00:00Z";
+  const run = makeCtx(stateDir, sessions, { onPeak: "block" });
+  const cleanup = await plugin.setup(run.ctx);
+  await wait(60);
+
+  await assert.rejects(
+    () => run.hooks.prompt({ sessionID: "s-peak", prompt: { text: "blocked" } }),
+    /Paused:/,
+  );
+  assert.equal(readQueue(stateDir).length, 0, "block mode queued a prompt");
+  assert.match(run.synthetic.at(-1).text, /Paused by off-peak guard/);
+  assert.equal(run.synthetic.at(-1).resume, false, "blocked notice resumed a turn at peak");
+
+  assert.ok(run.hooks["execute.before"], "block mode did not block tools by default");
+  await assert.rejects(() => run.hooks["execute.before"]({ sessionID: "s-peak" }), /Paused:/);
+
+  cleanup();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+}
+
+// ------------------------- continue mode with an explicit blockTools override
+{
+  const stateDir = mkdtemp();
+  process.env.OFFPEAK_NOW = "2026-11-23T02:00:00Z";
+  const run = makeCtx(stateDir, sessions, { blockTools: true });
+  const cleanup = await plugin.setup(run.ctx);
+  await wait(60);
+
+  assert.ok(run.hooks["execute.before"], "an explicit blockTools:true did not block tools");
+  await assert.rejects(() => run.hooks["execute.before"]({ sessionID: "s-peak" }), /Paused:/);
+  // A prompt still queues: blockTools only governs in-flight turns.
+  await assert.rejects(
+    () => run.hooks.prompt({ sessionID: "s-peak", prompt: { text: "queued anyway" } }),
+    /Queued:/,
+  );
+  assert.equal(readQueue(stateDir).length, 1, "blockTools:true changed prompt queuing");
+
+  cleanup();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+}
+
+// ------------------------------------------- persisted queue drains on load
+{
+  const stateDir = mkdtemp();
+  fs.writeFileSync(
+    path.join(stateDir, "queue.json"),
+    JSON.stringify({
+      version: 1,
+      entries: [
+        { id: "q_old", sessionID: "s-off", text: "queued before restart", at: Date.now() },
+      ],
+    }),
+  );
+  process.env.OFFPEAK_NOW = "2026-11-23T10:05:00Z"; // off-peak on load
+  const run = makeCtx(stateDir, sessions);
+  const cleanup = await plugin.setup(run.ctx);
+  await wait(120);
+  assert.equal(run.replayed.length, 1, "a persisted queue did not replay after a restart");
+  assert.equal(run.replayed[0].text, "queued before restart");
+  assert.equal(readQueue(stateDir).length, 0, "the persisted queue was not cleared");
+  cleanup();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+}
+
+// -------------------------------------------------- stale entries are dropped
+{
+  const stateDir = mkdtemp();
+  fs.writeFileSync(
+    path.join(stateDir, "queue.json"),
+    JSON.stringify({
+      version: 1,
+      entries: [
+        {
+          id: "q_stale",
+          sessionID: "s-off",
+          text: "from days ago",
+          at: Date.now() - 13 * 60 * 60_000,
+        },
+      ],
+    }),
+  );
+  process.env.OFFPEAK_NOW = "2026-11-23T10:05:00Z";
+  const run = makeCtx(stateDir, sessions);
+  const cleanup = await plugin.setup(run.ctx);
+  await wait(120);
+  assert.equal(run.replayed.length, 0, "a stale prompt was replayed");
+  assert.equal(readQueue(stateDir).length, 0, "a stale prompt stayed in the queue");
+  cleanup();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+}
+
+delete process.env.OFFPEAK_NOW;
+delete process.env.OFFPEAK_TICK_MS;
+
+console.log("agentic-offpeak selftest: ok");
