@@ -1,8 +1,9 @@
 # Windows toast notification on DeepSeek peak-pricing on/off transitions
-# (same window as deepseek-peak-guard.sh and the OpenCode plugin's schedule.js:
-# 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri; effective 2026-08-16). This is one
-# of several copies of that rule (pricing.go, the bash guard, schedule.js, now
-# this) -- keep them in sync by hand if the schedule ever changes.
+# (same window as deepseek-peak-guard.sh, deepseek-auto-toggle.cjs and the
+# OpenCode plugin's schedule.js: 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri;
+# effective 2026-08-16). This is one of several copies of that rule (schedule.js,
+# the bash guard, deepseek-auto-toggle.cjs, now this) -- schedule.js carries the
+# canonical list; keep them in sync by hand if the schedule ever changes.
 #
 # Not a Claude Code hook: nothing here reacts to a session event, so it is
 # not wired into hooks.json. It is meant to run on a timer (Task Scheduler)

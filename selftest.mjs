@@ -142,6 +142,13 @@ process.env.OFFPEAK_TICK_MS = "25";
   );
   assert.equal(readQueue(stateDir).length, 1, "a subagent prompt was queued");
 
+  // A session that cannot be resolved is rejected, not queued: parentage is unknown.
+  await assert.rejects(
+    () => run.hooks.prompt({ sessionID: "s-missing", prompt: { text: "ghost" } }),
+    /Paused:/,
+  );
+  assert.equal(readQueue(stateDir).length, 1, "an unresolvable session was queued");
+
   // Local / unguarded providers keep working through peak.
   await run.hooks.prompt({ sessionID: "s-local", prompt: { text: "local" } });
   await run.hooks.prompt({ sessionID: "s-child-local", prompt: { text: "local child" } });

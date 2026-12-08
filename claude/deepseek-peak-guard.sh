@@ -18,7 +18,8 @@
 # isDeepSeekBacked() (the two files implement one rule, not one piece of code).
 # Known gap: unlike the JS hook, this grep does not resolve ${VAR} placeholders
 # in the overlay's declared value, so a placeholder-declared route is not
-# recognized here -- fails closed, i.e. today's behaviour, never a regression.
+# recognized here -- fails open (the prompt passes), i.e. today's behaviour,
+# never a regression.
 
 config_dir="${CLAUDE_CONFIG_DIR:-${USERPROFILE:-$HOME}/.claude}"
 deepseek_env_file="$config_dir/.deepseek-env.json"
@@ -37,7 +38,7 @@ case "${ANTHROPIC_BASE_URL:-}" in
 esac
 
 override_file="$config_dir/.provider-override"
-if [ -f "$override_file" ] && [ "$(tr -d '[:space:]' < "$override_file")" = "deepseek" ]; then
+if [ -f "$override_file" ] && [ "$(tr -d '[:space:]' < "$override_file" | tr '[:upper:]' '[:lower:]')" = "deepseek" ]; then
   exit 0
 fi
 

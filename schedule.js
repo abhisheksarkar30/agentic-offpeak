@@ -1,9 +1,15 @@
-// DeepSeek peak-pricing schedule. Kept in one place so the plugin, its selftest and the
-// README cannot drift apart.
+// DeepSeek peak-pricing schedule. This is the OpenCode source of truth; the Claude Code
+// adapter carries its own copies because it must run without importing this file.
 //
 // Peak is 01:00-04:00 and 06:00-10:00 UTC, Monday-Friday. Every other hour, including all
-// weekend hours, is off-peak. This is the same window as the Claude Code peak guard
-// (deepseek-peak-guard.sh) and deepseek-auto-toggle.js.
+// weekend hours, is off-peak.
+//
+// Copies of this rule that must change together (canonical list):
+//   - schedule.js (this file; the OpenCode plugin and its selftest)
+//   - claude/deepseek-peak-guard.sh (bash UserPromptSubmit guard)
+//   - claude/deepseek-auto-toggle.cjs (SessionStart provider toggle)
+//   - claude/deepseek-peak-notify.ps1 (Windows transition toast)
+//   - the README "Schedule" table
 
 export const PEAK_WINDOWS = [
   [1, 4],

@@ -11,10 +11,12 @@
 # The key lives only in the DEEPSEEK_API_KEY user environment variable; no config
 # file on this machine holds it. See agentic-ai-artifacts/README.md.
 #
-# Read it back from the registry rather than $env: -- a Claude Code process only
+# Read it back from the registry first, not $env: -- a Claude Code process only
 # inherits the environment it was launched with, so setting or editing the variable
-# after launch leaves the helper printing nothing and failing until every parent
-# process is restarted. GetEnvironmentVariable(...,'User') always reads the live value.
-$key = $env:DEEPSEEK_API_KEY
-if (-not $key) { $key = [Environment]::GetEnvironmentVariable('DEEPSEEK_API_KEY', 'User') }
+# after launch leaves $env: stale (or empty) until every parent process is restarted.
+# GetEnvironmentVariable(...,'User') always reads the live value, so an edited key
+# takes effect without a restart. $env: is only a fallback for a value that is not
+# stored in the User scope.
+$key = [Environment]::GetEnvironmentVariable('DEEPSEEK_API_KEY', 'User')
+if (-not $key) { $key = $env:DEEPSEEK_API_KEY }
 [Console]::Out.Write($key)

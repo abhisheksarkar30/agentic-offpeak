@@ -18,7 +18,8 @@
 //   notify      desktop notifications (default true)
 //   sound       macOS notification sound (default "Glass"; "" for silent)
 //   stateDir    where state.json, queue.json and offpeak.log live
-//               (default ~/.config/opencode/offpeak)
+//               (default: "offpeak" under the user's ~/.config/opencode; a supplied
+//               path is used verbatim and must be absolute -- "~" is not expanded)
 //   log         write offpeak.log (default true)
 //
 // Escape hatch while testing: OPENCODE_OFFPEAK_DISABLE=1.
@@ -198,6 +199,23 @@ export default {
       }
     };
 
+    // A queue write must hold the lock: a drain claims entries by reading and then clearing
+    // the shared file, so an unlocked write interleaved with that claim (read old entries,
+    // append, write) would be erased by the drain's clear. Retry briefly instead of writing
+    // outside the lock; a lock held longer than this loses the attempt (the client can
+    // resend), which is recoverable -- a silently lost entry is not.
+    const writeQueueLocked = (mutate) => {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        if (withLock(mutate)) return true;
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        } catch {
+          // No SharedArrayBuffer: retry immediately.
+        }
+      }
+      return false;
+    };
+
     const jsonSafe = (value, limit = 4096) => {
       if (!value || typeof value !== "object") return undefined;
       try {
@@ -231,7 +249,9 @@ export default {
         }
         writeQueue(entries);
       };
-      if (!withLock(write)) write(); // a momentarily held lock must not lose a prompt
+      if (!writeQueueLocked(write)) {
+        log(`queue write skipped session=${entry.sessionID}: lock held`);
+      }
     };
 
     let draining = false;
@@ -294,8 +314,8 @@ export default {
           }
         }
         if (retry.length) {
-          if (!withLock(() => writeQueue([...readQueue(), ...retry]))) {
-            writeQueue([...readQueue(), ...retry]);
+          if (!writeQueueLocked(() => writeQueue([...readQueue(), ...retry]))) {
+            log(`retry re-add skipped: lock held (${retry.length} prompt(s))`);
           }
         }
         if (replayed || dropped) {
@@ -377,6 +397,10 @@ export default {
       if (cached && Date.now() - cached.at < SESSION_TTL_MS) return cached.info;
       try {
         const session = await ctx.session.get({ sessionID });
+        // A session that does not resolve is not a parentless session: parentage
+        // is unknown, so reject it (the caller treats null as unresolved) rather
+        // than queueing a prompt whose ownership we cannot establish.
+        if (!session) return null;
         const providerIDs = new Set();
         let current = session;
         for (let depth = 0; current && depth < 8; depth++) {
@@ -484,7 +508,6 @@ export default {
         agents: Array.isArray(event.prompt?.agents) ? event.prompt.agents : undefined,
         skills: Array.isArray(event.prompt?.skills) ? event.prompt.skills : undefined,
         metadata: jsonSafe(event.metadata),
-        delivery: event.delivery === "queue" ? "queue" : undefined,
       });
       log(`queued prompt session=${sessionID} providers=${info.providerIDs.join(",") || "?"}`);
       notifyQueued(next);

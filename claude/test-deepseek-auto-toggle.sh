@@ -165,6 +165,21 @@ else
   fails=$((fails + 1))
 fi
 
+# A matching installed base URL only proves the route, not the whole overlay: an
+# owned key the overlay names but that is absent (e.g. added to the overlay later,
+# or a user already on DeepSeek who then followed setup) still has to be installed.
+# A present value edited by hand must survive, so only absent keys are written.
+OVERLAY_LATE_KEYS="{\"env\":{\"ANTHROPIC_BASE_URL\":\"$DEEPSEEK_URL\",\"ANTHROPIC_MODEL\":\"deepseek-flash\"},\"settings\":{\"apiKeyHelper\":\"my-helper-script\"}}"
+sectioned "$OVERLAY_LATE_KEYS"
+node -e 'const f=process.argv[1],fs=require("fs");const s=JSON.parse(fs.readFileSync(f,"utf8"));s.env={ANTHROPIC_BASE_URL:process.argv[2]};fs.writeFileSync(f,JSON.stringify(s))' "$tmp/.claude/settings.json" "$DEEPSEEK_URL"
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_OFF" node "$hook")"
+if USERPROFILE="$tmp" HOME="$tmp" node -e 'const s=require(process.argv[1]);process.exit(s.env&&s.env.ANTHROPIC_MODEL==="deepseek-flash"&&s.env.ANTHROPIC_BASE_URL===process.argv[2]&&s.apiKeyHelper==="my-helper-script"?0:1)' "$tmp/.claude/settings.json" "$DEEPSEEK_URL"; then
+  printf '  ok   matching base URL still installs the rest of the overlay off-peak\n'
+else
+  printf '  FAIL matching base URL skipped overlay keys that were absent\n         env: %s helper: %s out: %s\n' "$(env_of)" "$(top_of apiKeyHelper)" "$out"
+  fails=$((fails + 1))
+fi
+
 # The overlay's second section: top-level settings keys. apiKeyHelper is the
 # credential slot -- it sits above the subscription login in Claude Code's
 # precedence, so it must be installed off-peak and *removed* at peak.
@@ -200,16 +215,23 @@ else
   fails=$((fails + 1))
 fi
 
-# A `settings` section that isn't an object: Object.assign would spread a string
-# into numeric keys, so this must be ignored rather than written through.
+# A `settings` section that isn't an object makes the overlay invalid: it cannot
+# name its top-level keys, and Object.assign would spread a string into numeric
+# ones. The run must decline and write nothing through.
 sectioned "{\"env\":{\"ANTHROPIC_BASE_URL\":\"$DEEPSEEK_URL\"},\"settings\":\"nonsense\"}"
-run "$FRI_OFF" > /dev/null
-if [ "$(top_of 0)" = "-" ]; then
-  printf '  ok   a non-object settings section is ignored, not spread\n'
-else
-  printf '  FAIL a non-object settings section leaked into settings.json\n         got: %s\n' "$(top_of 0)"
-  fails=$((fails + 1))
-fi
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_OFF" node "$hook")"
+case "$out" in
+  *'missing/invalid'*)
+    if [ "$(top_of 0)" = "-" ]; then
+      printf '  ok   a non-object settings section makes the overlay invalid, not spread\n'
+    else
+      printf '  FAIL a non-object settings section leaked into settings.json\n         got: %s\n' "$(top_of 0)"
+      fails=$((fails + 1))
+    fi ;;
+  *)
+    printf '  FAIL a non-object settings section was not rejected as invalid\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+esac
 
 # ${VAR} is expanded by the hook from its own environment. Claude Code does NOT do
 # this for `env` values, so an unresolved placeholder would be sent verbatim and
@@ -235,6 +257,233 @@ case "$out" in
     fi ;;
   *)
     printf '  FAIL an unresolvable placeholder was not reported\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+esac
+
+# The refusal is one-directional: at peak the overlay is removed without needing
+# the value, so an unresolved placeholder must not strand the session on DeepSeek
+# (that direction only deletes keys; the old code returned early and kept billing
+# at 2x through the whole window while saying it was on Claude Pro).
+seed "{\"ANTHROPIC_BASE_URL\":\"$DEEPSEEK_URL\"}"
+printf '%s' "{\"env\":{\"ANTHROPIC_BASE_URL\":\"$DEEPSEEK_URL\",\"ANTHROPIC_MODEL\":\"\${PROBE_UNSET_PEAK}\"}}" > "$tmp/.claude/.deepseek-env.json"
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_PEAK" node "$hook")"
+case "$out" in
+  *'Staying on Claude Pro'*)
+    printf '  FAIL peak refused on an unresolved placeholder instead of removing the overlay\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+  *)
+    if [ "$(env_of)" = "-" ]; then
+      printf '  ok   peak removes the overlay even when a placeholder is unresolved\n'
+    else
+      printf '  FAIL peak left the overlay in place\n         got: %s\n' "$(env_of)"
+      fails=$((fails + 1))
+    fi ;;
+esac
+
+# ...and it must cover the overlay's *own* base URL, not just a secondary key.
+# When the declared ANTHROPIC_BASE_URL is an unresolved ${VAR}, a proxy-fronted
+# route has no "deepseek" substring to recognize it by, so the pre-fix code
+# classified the session "pro", returned early, and left the overlay + credentials
+# installed -- billing DeepSeek at 2x through the whole window. At peak it must be
+# removed, and the hook must say the route could not be verified.
+seed "{\"ANTHROPIC_BASE_URL\":\"$LENS_URL\",\"ANTHROPIC_AUTH_TOKEN\":\"sk-test\"}"
+printf '%s' "{\"env\":{\"ANTHROPIC_BASE_URL\":\"\${PROBE_UNSET_LENS}\"}}" > "$tmp/.claude/.deepseek-env.json"
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_PEAK" node "$hook")"
+case "$out" in
+  *'could not be verified'*)
+    if [ "$(env_of)" = "-" ]; then
+      printf '  ok   peak removes an unverifiable proxy overlay instead of billing 2x\n'
+    else
+      printf '  FAIL peak left an unverifiable proxy overlay in place\n         got: %s\n' "$(env_of)"
+      fails=$((fails + 1))
+    fi ;;
+  *)
+    printf '  FAIL an unverifiable proxy overlay was removed without a warning\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+esac
+
+# --- F3.1: overlays that cannot name the route -------------------------------
+# A valid overlay with no ANTHROPIC_BASE_URL, a non-object overlay, and a
+# settings-only overlay all used to short-circuit on "current === desired" while
+# DeepSeek credentials remained. None may survive a peak run.
+
+# Overlay present but no declared base URL: the installed proxy route cannot be
+# verified, so peak must still remove the overlay-owned keys and credential slots.
+sectioned '{"env":{"ANTHROPIC_MODEL":"deepseek-flash"},"settings":{"apiKeyHelper":"my-helper-script"}}'
+node -e 'const f=process.argv[1],fs=require("fs");const s=JSON.parse(fs.readFileSync(f,"utf8"));s.env={ANTHROPIC_BASE_URL:process.argv[2],ANTHROPIC_AUTH_TOKEN:"sk-test",ANTHROPIC_MODEL:"deepseek-flash"};s.apiKeyHelper="my-helper-script";fs.writeFileSync(f,JSON.stringify(s))' "$tmp/.claude/settings.json" "$LENS_URL"
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_PEAK" node "$hook")"
+case "$out" in
+  *'could not be verified'*)
+    # F5.1: the purpose clause belongs to the key/credential removal. The left
+    # route is the remaining billing exposure, so "left in place to avoid 2x
+    # peak billing" inverts the rationale; the route-left clause must follow it.
+    case "$out" in
+      *'left in place to avoid 2x peak billing'*) note_ok=no ;;
+      *'removed to avoid 2x peak billing'*'; the installed route itself was left in place'*) note_ok=yes ;;
+      *) note_ok=no ;;
+    esac
+    if [ "$note_ok" = yes ] && [ "$(top_of apiKeyHelper)" = "-" ] && USERPROFILE="$tmp" HOME="$tmp" node -e 'const e=require(process.argv[1]).env||{};process.exit(e.ANTHROPIC_BASE_URL===process.argv[2]&&!('ANTHROPIC_AUTH_TOKEN' in e)&&e.ANTHROPIC_MODEL===undefined?0:1)' "$tmp/.claude/settings.json" "$LENS_URL"; then
+      printf '  ok   overlay without a base URL removes owned keys + credentials at peak, billing rationale on the removal\n'
+    else
+      printf '  FAIL overlay without a base URL: note_ok=%s env: %s helper: %s\n         out: %s\n' "$note_ok" "$(env_of)" "$(top_of apiKeyHelper)" "$out"
+      fails=$((fails + 1))
+    fi ;;
+  *)
+    printf '  FAIL overlay without a base URL was not reported as unverifiable\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+esac
+
+# The legacy flat-map shape with no base URL is the same state.
+seed "{\"ANTHROPIC_BASE_URL\":\"$LENS_URL\",\"ANTHROPIC_AUTH_TOKEN\":\"sk-test\",\"ANTHROPIC_MODEL\":\"deepseek-flash\"}"
+printf '%s' '{"ANTHROPIC_MODEL":"deepseek-flash"}' > "$tmp/.claude/.deepseek-env.json"
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_PEAK" node "$hook")"
+case "$out" in
+  *'could not be verified'*)
+    if USERPROFILE="$tmp" HOME="$tmp" node -e 'const e=require(process.argv[1]).env||{};process.exit(e.ANTHROPIC_BASE_URL===process.argv[2]&&!('ANTHROPIC_AUTH_TOKEN' in e)&&e.ANTHROPIC_MODEL===undefined?0:1)' "$tmp/.claude/settings.json" "$LENS_URL"; then
+      printf '  ok   flat overlay without a base URL removes owned keys + credentials at peak\n'
+    else
+      printf '  FAIL flat overlay without a base URL left owned keys/credentials behind\n         env: %s\n' "$(env_of)"
+      fails=$((fails + 1))
+    fi ;;
+  *)
+    printf '  FAIL flat overlay without a base URL was not reported as unverifiable\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+esac
+
+# F4.2: the same no-base-URL overlay on a *direct* DeepSeek route. The overlay
+# does not own ANTHROPIC_BASE_URL, so peak removes the owned keys but leaves the
+# route. The completion message must not claim a switch to Claude Pro it did not
+# make (the unverifiable lens variant above gets the "could not be verified" note;
+# a direct route is recognized as DeepSeek, so it needs its own wording).
+sectioned '{"env":{"ANTHROPIC_MODEL":"deepseek-flash"},"settings":{"apiKeyHelper":"my-helper-script"}}'
+node -e 'const f=process.argv[1],fs=require("fs");const s=JSON.parse(fs.readFileSync(f,"utf8"));s.env={ANTHROPIC_BASE_URL:process.argv[2],ANTHROPIC_AUTH_TOKEN:"sk-test",ANTHROPIC_MODEL:"deepseek-flash"};s.apiKeyHelper="my-helper-script";fs.writeFileSync(f,JSON.stringify(s))' "$tmp/.claude/settings.json" "$DEEPSEEK_URL"
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_PEAK" node "$hook")"
+case "$out" in
+  *'Provider switched to Claude Pro'*)
+    printf '  FAIL no-base-URL overlay on a direct route claimed a switch it did not make\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+  *'left in place'*)
+    if USERPROFILE="$tmp" HOME="$tmp" node -e 'const s=require(process.argv[1]);const e=s.env||{};process.exit(e.ANTHROPIC_BASE_URL===process.argv[2]&&!('ANTHROPIC_AUTH_TOKEN' in e)&&e.ANTHROPIC_MODEL===undefined&&s.apiKeyHelper===undefined?0:1)' "$tmp/.claude/settings.json" "$DEEPSEEK_URL"; then
+      printf '  ok   no-base-URL overlay on a direct route leaves the route and says so\n'
+    else
+      printf '  FAIL no-base-URL overlay on a direct route disturbed the unowned route/keys\n         env: %s helper: %s\n' "$(env_of)" "$(top_of apiKeyHelper)"
+      fails=$((fails + 1))
+    fi ;;
+  *)
+    printf '  FAIL no-base-URL overlay on a direct route did not explain the left-in-place route\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+esac
+
+# A top-level array overlay (and a scalar) cannot name our keys. Treat it as
+# missing/invalid so peak clears the whole env block + apiKeyHelper instead of
+# iterating Object.keys([])/a string and leaving the DeepSeek base URL installed.
+malformed_overlay_peak() { # <label> <overlay-contents>
+  seed "{\"ANTHROPIC_BASE_URL\":\"$DEEPSEEK_URL\",\"ANTHROPIC_AUTH_TOKEN\":\"sk-test\"}"
+  printf '%s' "$2" > "$tmp/.claude/.deepseek-env.json"
+  node -e 'const f=process.argv[1],fs=require("fs");const s=JSON.parse(fs.readFileSync(f,"utf8"));s.apiKeyHelper="stale-helper";fs.writeFileSync(f,JSON.stringify(s))' "$tmp/.claude/settings.json"
+  out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_PEAK" node "$hook")"
+  case "$out" in
+    *'env block and apiKeyHelper were cleared'*)
+      if [ "$(env_of)" = "-" ] && [ "$(top_of apiKeyHelper)" = "-" ]; then
+        printf '  ok   %s overlay is treated as invalid at peak\n' "$1"
+      else
+        printf '  FAIL %s overlay survived peak\n         env: %s helper: %s\n' "$1" "$(env_of)" "$(top_of apiKeyHelper)"
+        fails=$((fails + 1))
+      fi ;;
+    *)
+      printf '  FAIL %s overlay did not take the invalid clear\n         got: %s\n' "$1" "$out"
+      fails=$((fails + 1)) ;;
+  esac
+}
+malformed_overlay_peak "array" '[]'
+malformed_overlay_peak "scalar" '"https://example.invalid/anthropic"'
+malformed_overlay_peak "non-object env section" '{"env":"nonsense"}'
+
+# Settings-only overlay: off-peak installs the owned top-level key with no base
+# URL installed, so "current" is already "pro" at peak. The cleanup must still run.
+sectioned '{"settings":{"apiKeyHelper":"settings-only-helper"}}'
+run "$FRI_OFF" > /dev/null
+if [ "$(top_of apiKeyHelper)" = '"settings-only-helper"' ]; then
+  run "$FRI_PEAK" > /dev/null
+  if [ "$(top_of apiKeyHelper)" = "-" ]; then
+    printf '  ok   settings-only overlay is removed at peak even when the route is Pro\n'
+  else
+    printf '  FAIL settings-only overlay helper survived peak\n         got: %s\n' "$(top_of apiKeyHelper)"
+    fails=$((fails + 1))
+  fi
+else
+  printf '  FAIL settings-only overlay was not installed off-peak\n         got: %s\n' "$(top_of apiKeyHelper)"
+  fails=$((fails + 1))
+fi
+
+# Missing overlay + a stale top-level apiKeyHelper and no installed base URL:
+# "current" is "pro", but the helper still has to be cleared at peak.
+fixture auto "" --no-env-file
+node -e 'const f=process.argv[1],fs=require("fs");const s=JSON.parse(fs.readFileSync(f,"utf8"));s.apiKeyHelper="stale-helper";fs.writeFileSync(f,JSON.stringify(s))' "$tmp/.claude/settings.json"
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_PEAK" node "$hook")"
+case "$out" in
+  *'apiKeyHelper were cleared'*)
+    if [ "$(top_of apiKeyHelper)" = "-" ]; then
+      printf '  ok   missing overlay + helper + no env clears the helper at peak\n'
+    else
+      printf '  FAIL missing overlay + helper left the helper at peak\n         got: %s\n' "$(top_of apiKeyHelper)"
+      fails=$((fails + 1))
+    fi ;;
+  *)
+    printf '  FAIL missing overlay + helper did not report the clear\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+esac
+
+# --- F3.4: off-peak refusal message -----------------------------------------
+# The refusal leaves the current route installed. It must only say "Staying on
+# Claude Pro" when that route is actually Pro; an unverified proxy route is not.
+seed "{\"ANTHROPIC_BASE_URL\":\"$LENS_URL\"}"
+printf '%s' '{"env":{"ANTHROPIC_BASE_URL":"${PROBE_UNSET_LENS}"}}' > "$tmp/.claude/.deepseek-env.json"
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_OFF" node "$hook")"
+case "$out" in
+  *'Staying on Claude Pro'*)
+    printf '  FAIL unresolved-placeholder refusal claimed Claude Pro on a proxy route\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+  *'could not be verified'*)
+    if [ "$(env_of)" = "{\"ANTHROPIC_BASE_URL\":\"$LENS_URL\"}" ]; then
+      printf '  ok   off-peak refusal says an unverifiable route was left in place\n'
+    else
+      printf '  FAIL off-peak refusal changed the unverifiable route\n         got: %s\n' "$(env_of)"
+      fails=$((fails + 1))
+    fi ;;
+  *)
+    printf '  FAIL off-peak refusal did not explain the unverifiable route\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+esac
+
+seed "{\"ANTHROPIC_BASE_URL\":\"$LENS_URL\"}"
+rm -f "$tmp/.claude/.deepseek-env.json"
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_OFF" node "$hook")"
+case "$out" in
+  *'Staying on Claude Pro'*)
+    printf '  FAIL missing-overlay refusal claimed Claude Pro on a proxy route\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+  *'could not be verified'*)
+    printf '  ok   missing-overlay off-peak refusal says the route was left in place\n' ;;
+  *)
+    printf '  FAIL missing-overlay refusal did not explain the unverifiable route\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+esac
+
+# A direct DeepSeek route is already recognized by its URL even when the
+# overlay's own base URL is an unresolved placeholder. The refusal must not
+# claim the user is on Claude Pro in that state.
+seed "{\"ANTHROPIC_BASE_URL\":\"$DEEPSEEK_URL\"}"
+printf '%s' '{"env":{"ANTHROPIC_BASE_URL":"${PROBE_UNSET_DIRECT}","ANTHROPIC_MODEL":"deepseek-flash"}}' > "$tmp/.claude/.deepseek-env.json"
+out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_OFF" node "$hook")"
+case "$out" in
+  *'Staying on Claude Pro'*)
+    printf '  FAIL unresolved-placeholder refusal claimed Claude Pro on a DeepSeek route\n         got: %s\n' "$out"
+    fails=$((fails + 1)) ;;
+  *'already DeepSeek'*)
+    printf '  ok   off-peak refusal names an already-DeepSeek route correctly\n' ;;
+  *)
+    printf '  FAIL off-peak refusal did not explain the already-DeepSeek route\n         got: %s\n' "$out"
     fails=$((fails + 1)) ;;
 esac
 
@@ -304,17 +553,31 @@ else
   fails=$((fails + 1))
 fi
 
-# Missing overlay: the predicate has no declared value to fall back on, so a
-# lens-backed route (already configured in settings.json) is misclassified as
-# "pro" by the substring clause alone -- today's behaviour, unchanged by this
-# bead. Confirms the fallback is the old substring rule, not a crash.
+# Missing overlay, off-peak: the predicate has no declared value to fall back on,
+# so a lens-backed route (already configured in settings.json) is left where it is
+# (the run declines to switch with no overlay, rather than writing anything).
+# Confirms the off-peak fallback is not a crash; the peak sibling below asserts the
+# route is actually cleared when it could otherwise bill at 2x.
 seed "{\"ANTHROPIC_BASE_URL\":\"$LENS_URL\"}"
 rm -f "$tmp/.claude/.deepseek-env.json"
 run "$FRI_OFF" > /dev/null
 if [ "$(env_of)" = "{\"ANTHROPIC_BASE_URL\":\"$LENS_URL\"}" ]; then
-  printf '  ok   lens URL, overlay missing -> falls back to substring rule\n'
+  printf '  ok   lens URL, overlay missing -> off-peak leaves it as-is\n'
 else
   printf '  FAIL lens URL, overlay missing did not fall back cleanly\n         got: %s\n' "$(env_of)"
+  fails=$((fails + 1))
+fi
+
+# The same missing overlay is equally unverifiable at peak: a lens route left in
+# settings.json must not be trusted as Pro, or it keeps billing DeepSeek through
+# the window. (Only the substring fallback is off-peak-safe.)
+seed "{\"ANTHROPIC_BASE_URL\":\"$LENS_URL\"}"
+rm -f "$tmp/.claude/.deepseek-env.json"
+run "$FRI_PEAK" > /dev/null
+if [ "$(env_of)" = "-" ]; then
+  printf '  ok   lens URL, overlay missing -> peak clears the route\n'
+else
+  printf '  FAIL lens URL, overlay missing -> peak left the route installed\n         got: %s\n' "$(env_of)"
   fails=$((fails + 1))
 fi
 

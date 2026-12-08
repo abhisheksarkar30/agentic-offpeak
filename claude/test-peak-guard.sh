@@ -60,6 +60,7 @@ guard_check "peak + DeepSeek session -> blocked"      block "$DEEPSEEK_URL" auto
 guard_check "off-peak + DeepSeek session -> allowed"  pass  "$DEEPSEEK_URL" auto     5 20
 guard_check "weekend + DeepSeek session -> allowed"   pass  "$DEEPSEEK_URL" auto     7 07
 guard_check "override=deepseek pins past the block"   pass  "$DEEPSEEK_URL" deepseek 5 07
+guard_check "override=DeepSeek (mixed case) pins too"  pass  "$DEEPSEEK_URL" DeepSeek 5 07
 guard_check "override=pro does not pin DeepSeek"      block "$DEEPSEEK_URL" pro      5 07
 guard_check "Claude Pro session is never blocked"     pass  ""               auto     5 07
 guard_check "04:00 UTC is past the window"            pass  "$DEEPSEEK_URL" auto     5 04
