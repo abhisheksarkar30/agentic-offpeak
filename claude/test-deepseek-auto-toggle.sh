@@ -322,7 +322,7 @@ case "$out" in
       *'removed to avoid 2x peak billing'*'; the installed route itself was left in place'*) note_ok=yes ;;
       *) note_ok=no ;;
     esac
-    if [ "$note_ok" = yes ] && [ "$(top_of apiKeyHelper)" = "-" ] && USERPROFILE="$tmp" HOME="$tmp" node -e 'const e=require(process.argv[1]).env||{};process.exit(e.ANTHROPIC_BASE_URL===process.argv[2]&&!('ANTHROPIC_AUTH_TOKEN' in e)&&e.ANTHROPIC_MODEL===undefined?0:1)' "$tmp/.claude/settings.json" "$LENS_URL"; then
+    if [ "$note_ok" = yes ] && [ "$(top_of apiKeyHelper)" = "-" ] && USERPROFILE="$tmp" HOME="$tmp" node -e 'const e=require(process.argv[1]).env||{};process.exit(e.ANTHROPIC_BASE_URL===process.argv[2]&&!("ANTHROPIC_AUTH_TOKEN" in e)&&e.ANTHROPIC_MODEL===undefined?0:1)' "$tmp/.claude/settings.json" "$LENS_URL"; then
       printf '  ok   overlay without a base URL removes owned keys + credentials at peak, billing rationale on the removal\n'
     else
       printf '  FAIL overlay without a base URL: note_ok=%s env: %s helper: %s\n         out: %s\n' "$note_ok" "$(env_of)" "$(top_of apiKeyHelper)" "$out"
@@ -339,7 +339,7 @@ printf '%s' '{"ANTHROPIC_MODEL":"deepseek-flash"}' > "$tmp/.claude/.deepseek-env
 out="$(USERPROFILE="$tmp" HOME="$tmp" DEEPSEEK_TOGGLE_NOW="$FRI_PEAK" node "$hook")"
 case "$out" in
   *'could not be verified'*)
-    if USERPROFILE="$tmp" HOME="$tmp" node -e 'const e=require(process.argv[1]).env||{};process.exit(e.ANTHROPIC_BASE_URL===process.argv[2]&&!('ANTHROPIC_AUTH_TOKEN' in e)&&e.ANTHROPIC_MODEL===undefined?0:1)' "$tmp/.claude/settings.json" "$LENS_URL"; then
+    if USERPROFILE="$tmp" HOME="$tmp" node -e 'const e=require(process.argv[1]).env||{};process.exit(e.ANTHROPIC_BASE_URL===process.argv[2]&&!("ANTHROPIC_AUTH_TOKEN" in e)&&e.ANTHROPIC_MODEL===undefined?0:1)' "$tmp/.claude/settings.json" "$LENS_URL"; then
       printf '  ok   flat overlay without a base URL removes owned keys + credentials at peak\n'
     else
       printf '  FAIL flat overlay without a base URL left owned keys/credentials behind\n         env: %s\n' "$(env_of)"
@@ -363,7 +363,7 @@ case "$out" in
     printf '  FAIL no-base-URL overlay on a direct route claimed a switch it did not make\n         got: %s\n' "$out"
     fails=$((fails + 1)) ;;
   *'left in place'*)
-    if USERPROFILE="$tmp" HOME="$tmp" node -e 'const s=require(process.argv[1]);const e=s.env||{};process.exit(e.ANTHROPIC_BASE_URL===process.argv[2]&&!('ANTHROPIC_AUTH_TOKEN' in e)&&e.ANTHROPIC_MODEL===undefined&&s.apiKeyHelper===undefined?0:1)' "$tmp/.claude/settings.json" "$DEEPSEEK_URL"; then
+    if USERPROFILE="$tmp" HOME="$tmp" node -e 'const s=require(process.argv[1]);const e=s.env||{};process.exit(e.ANTHROPIC_BASE_URL===process.argv[2]&&!("ANTHROPIC_AUTH_TOKEN" in e)&&e.ANTHROPIC_MODEL===undefined&&s.apiKeyHelper===undefined?0:1)' "$tmp/.claude/settings.json" "$DEEPSEEK_URL"; then
       printf '  ok   no-base-URL overlay on a direct route leaves the route and says so\n'
     else
       printf '  FAIL no-base-URL overlay on a direct route disturbed the unowned route/keys\n         env: %s helper: %s\n' "$(env_of)" "$(top_of apiKeyHelper)"
