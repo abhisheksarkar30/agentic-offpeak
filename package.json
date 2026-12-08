@@ -1,10 +1,10 @@
 {
   "name": "agentic-offpeak",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "OpenCode plugin that guards DeepSeek-backed sessions during peak-pricing hours: queues prompts and replays them at off-peak (default) or rejects them, with desktop notifications on each transition.",
+  "description": "DeepSeek peak-pricing guard for Claude Code and OpenCode: queues a peak prompt and replays it off-peak (default) or blocks it with the resume time, schedules the DeepSeek <-> Claude Pro provider toggle, and notifies on each transition.",
   "exports": {
     ".": "./index.js"
   },
