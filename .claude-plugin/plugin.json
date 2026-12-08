@@ -1,0 +1,9 @@
+{
+  "name": "agentic-offpeak",
+  "author": {
+    "name": "abhisheksarkar30"
+  },
+  "description": "DeepSeek peak-pricing policy for Claude Code and OpenCode: blocks or queues prompts during peak hours and notifies on each transition.",
+  "license": "MIT",
+  "version": "0.2.0"
+}

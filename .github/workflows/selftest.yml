@@ -20,3 +20,6 @@ jobs:
       - name: Off-peak guard selftest
         # Stubbed OpenCode context, temp state dir, notifications and logging off.
         run: node selftest.mjs
+      - name: Claude guard selftest
+        # Stubs `date` and a throwaway CLAUDE_CONFIG_DIR; no live config touched.
+        run: bash claude/test-peak-guard.sh

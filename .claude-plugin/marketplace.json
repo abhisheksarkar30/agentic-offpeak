@@ -1,0 +1,14 @@
+{
+  "name": "agentic-offpeak",
+  "description": "DeepSeek peak-pricing guard for Claude Code and OpenCode.",
+  "owner": {
+    "name": "abhisheksarkar30"
+  },
+  "plugins": [
+    {
+      "name": "agentic-offpeak",
+      "source": "./",
+      "description": "Blocks DeepSeek-backed Claude Code prompts during peak-pricing hours, and queues or rejects DeepSeek-backed OpenCode prompts with transition notifications."
+    }
+  ]
+}

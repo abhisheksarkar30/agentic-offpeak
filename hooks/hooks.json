@@ -1,0 +1,17 @@
+{
+  "description": "Blocks DeepSeek-backed Claude Code prompt submission during DeepSeek's peak-pricing hours (01:00-04:00 and 06:00-10:00 UTC, Mon-Fri).",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/claude/deepseek-peak-guard.sh\"",
+            "timeout": 5,
+            "statusMessage": "Checking DeepSeek peak-pricing window..."
+          }
+        ]
+      }
+    ]
+  }
+}
