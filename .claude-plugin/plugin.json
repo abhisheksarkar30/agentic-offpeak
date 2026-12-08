@@ -3,7 +3,7 @@
   "author": {
     "name": "abhisheksarkar30"
   },
-  "description": "DeepSeek peak-pricing policy for Claude Code and OpenCode: blocks or queues prompts during peak hours and notifies on each transition.",
+  "description": "DeepSeek peak-pricing policy for Claude Code and OpenCode: auto-toggles the Claude provider by schedule, blocks or queues prompts during peak hours, and notifies on each transition.",
   "license": "MIT",
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

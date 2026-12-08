@@ -1,13 +1,14 @@
 # agentic-offpeak
 
-Guards DeepSeek-backed sessions during DeepSeek's peak-pricing hours, for both
-[OpenCode](https://opencode.ai) and Claude Code.
+One repository for DeepSeek peak-pricing behaviour, across Claude Code and OpenCode.
 
 - **OpenCode** — a prompt that arrives at peak is **queued** and replayed automatically when the
   window closes (the default); `"onPeak": "block"` rejects it instead.
-- **Claude Code** — a `UserPromptSubmit` hook blocks the prompt at peak. Claude Code has no typed
-  prompt-replay API, so this adapter is block-only.
-- Both adapters post a desktop notification on every peak <-> off-peak transition.
+- **Claude Code prompt guard** — a `UserPromptSubmit` hook blocks the prompt at peak. Claude Code
+  has no typed prompt-replay API, so this adapter is block-only.
+- **Claude Code provider auto-toggle** — a `SessionStart` hook moves the machine between DeepSeek
+  and a Claude Pro subscription by schedule, so peak hours are never billed at 2x.
+- Both surfaces post a desktop notification on every peak <-> off-peak transition.
 
 This repository owns the peak-pricing policy for both adapters. It does not depend on, import from,
 or vendor any other agentic repository.
@@ -18,11 +19,14 @@ or vendor any other agentic repository.
 | --- | --- |
 | `index.js`, `schedule.js`, `notify.js` | OpenCode plugin |
 | `claude/deepseek-peak-guard.sh` | Claude Code `UserPromptSubmit` guard (block only) |
+| `claude/deepseek-auto-toggle.cjs` | Claude Code `SessionStart` provider toggle |
+| `claude/deepseek-key.ps1` | `apiKeyHelper` credential script (copied to `~/.claude/`) |
 | `claude/deepseek-peak-notify.ps1` / `.vbs` | Windows transition toast (Task Scheduler) |
 | `hooks/hooks.json` | Claude Code hook wiring |
 | `.claude-plugin/` | Claude plugin + marketplace manifests |
 | `selftest.mjs` | OpenCode self-check |
 | `claude/test-peak-guard.sh` | Claude guard self-check |
+| `claude/test-deepseek-auto-toggle.sh` | Claude provider-toggle self-check |
 
 ## Schedule
 
@@ -32,7 +36,8 @@ or vendor any other agentic repository.
 | Off-peak | every other hour, including all weekend | every other hour |
 
 `schedule.js` is the OpenCode source of truth. The bash guard carries its own copy of the window
-(it must run even when `node` is unavailable); update both if the schedule ever changes.
+(it must run when `node` is unavailable), and `deepseek-auto-toggle.cjs` carries another (Claude
+starts it with node). Update all three if the schedule ever changes.
 
 ## Install — OpenCode
 
@@ -58,14 +63,111 @@ runs inside OpenCode and shells out to `osascript` (macOS) or `notify-send` (Lin
 /plugin install agentic-offpeak@agentic-offpeak
 ```
 
-The guard only applies when the session actually targets DeepSeek: `ANTHROPIC_BASE_URL` names
-DeepSeek, or matches exactly what `~/.claude/.deepseek-env.json` declares (this recognizes a
-local-proxy-fronted route such as `deepseek-lens`). `~/.claude/.provider-override` containing
-`deepseek` makes the guard step aside entirely.
+That installs both Claude hooks: the `SessionStart` provider toggle and the `UserPromptSubmit`
+prompt guard. The guard only applies when the session actually targets DeepSeek:
+`ANTHROPIC_BASE_URL` names DeepSeek, or matches exactly what `~/.claude/.deepseek-env.json`
+declares (this recognizes a local-proxy-fronted route such as `deepseek-lens`).
+`~/.claude/.provider-override` containing `deepseek` makes the guard step aside entirely.
 
-`claude/deepseek-peak-notify.ps1` + `.vbs` are **not** a Claude hook. They are a Windows toast on
+`claude/deepseek-peak-notify.ps1` + `.vbs` are **not** Claude hooks. They are a Windows toast on
 transitions, meant to run from Task Scheduler every 5 minutes whether Claude Code is open or not.
 The `schtasks` command is in the script header.
+
+## Claude Code provider auto-toggle
+
+The `SessionStart` hook keeps `~/.claude/settings.json`'s top-level `env` block in sync with the
+schedule:
+
+- **Peak** — the overlay named in `~/.claude/.deepseek-env.json` is removed, so the next launch
+  uses the Claude Pro subscription.
+- **Off-peak** — that overlay is restored, so the next launch uses DeepSeek.
+
+It only affects the **next** launch: env vars are read once at process start, so a running session
+is never mutated under itself. It owns exactly what the overlay names — the `env` keys it merges
+into settings.json's `env` block, plus any top-level `settings` keys — and nothing else. Anything
+else you keep in `settings.json` survives a switch untouched.
+
+### Setup (once per machine)
+
+The key lives in a **user environment variable**, so no config file on the machine holds it in
+plaintext. Three pieces:
+
+1. **The variable.** Set it at user scope; restart the terminal afterwards if the overlay below
+   uses `${VAR}`, since the hook resolves placeholders from its own launch-time environment:
+
+   ```powershell
+   [Environment]::SetEnvironmentVariable('DEEPSEEK_API_KEY', '<your key>', 'User')
+   ```
+
+2. **The helper** — copy `claude/deepseek-key.ps1` to `~/.claude/deepseek-key.ps1`. This is the
+   `apiKeyHelper` Claude Code runs to obtain the credential, and it is why the key never needs to
+   be written to disk. It prints the variable and *nothing else* — since Claude Code 2.1.227 a
+   banner or log line alongside it makes the helper fail, and `[Console]::Out.Write` is used over
+   `Write-Output` to avoid the trailing newline.
+
+   Read the registry rather than `$env:`, as the script does. Windows never pushes an environment
+   change into a running process, so a variable set after `claude` launched is invisible to it —
+   `$env:DEEPSEEK_API_KEY` comes back empty, the helper prints nothing, and Claude Code reports
+   *"Your apiKeyHelper script is failing"*. Falling back to
+   `[Environment]::GetEnvironmentVariable('DEEPSEEK_API_KEY','User')` reads the live value and
+   removes that failure mode. Printing nothing when the variable is genuinely unset is still
+   deliberate: loud, rather than a stale credential or a silent 401.
+
+3. **The overlay** — `~/.claude/.deepseek-env.json` declares what the toggle owns. `env` keys go
+   into `settings.json`'s `env` block; `settings` keys are written at its top level, which is where
+   `apiKeyHelper` lives (it is a settings key, not an environment variable):
+
+   ```json
+   {
+     "env": {
+       "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+       "ANTHROPIC_MODEL": "deepseek-flash"
+     },
+     "settings": {
+       "apiKeyHelper": "powershell -NoProfile -File C:\\Users\\<you>\\.claude\\deepseek-key.ps1"
+     }
+   }
+   ```
+
+   Values may reference `${VAR}`, resolved from the environment when the hook runs. Claude Code
+   does **not** expand `${VAR}` in an `env` block itself (that is an open feature request, and it
+   expands them only in `.mcp.json`), so the hook resolves them before writing — and refuses,
+   staying on Claude Pro, if one cannot be resolved.
+
+4. `~/.claude/.provider-override` pins the choice regardless of schedule — `deepseek` or `pro`.
+   Any other content (including `auto`, the default, or a missing file) follows the schedule.
+
+### Proxy-fronted DeepSeek routes (e.g. `deepseek-lens`)
+
+The toggle used to decide "is this session DeepSeek-backed?" by looking for the substring
+`deepseek` in `ANTHROPIC_BASE_URL` — which a local proxy's `127.0.0.1` URL never contains, so a
+proxy-fronted session was invisible to it: the toggle overwrote the proxy URL on the next
+off-peak launch. It now also recognizes a route as DeepSeek-backed when the effective
+`ANTHROPIC_BASE_URL` matches **exactly** what `.deepseek-env.json` declares — so when a local
+proxy sits in front of DeepSeek, point the overlay at the proxy instead of at DeepSeek directly:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"
+  },
+  ...
+}
+```
+
+(`http://127.0.0.1:8787` is `deepseek-lens`'s default address; use whatever address your proxy
+actually listens on.) The overlay is the machine's statement of what the DeepSeek route looks
+like — the toggle reads it to decide whether a session is DeepSeek-backed, so a non-DeepSeek-looking
+URL there is expected and correct. The prompt guard reads the same declared value, so one overlay
+covers both.
+
+The `.provider-override` escape hatch is unchanged: `deepseek` still pins the provider for the
+toggle, and the prompt guard steps aside too, proxy or not.
+
+**If `CLAUDE_CONFIG_DIR` relocates your config directory**, both hooks follow it — `settings.json`,
+the overlay and `.provider-override` all move together. The *manual* setup steps above do not:
+where you copied `deepseek-key.ps1`, and the absolute `apiKeyHelper` path inside the overlay
+(step 3), are literals you wrote yourself and must update by hand if you relocate the directory.
 
 ## OpenCode behaviour
 
@@ -143,12 +245,13 @@ Replay is best-effort, not exactly-once:
 ```bash
 node selftest.mjs
 bash claude/test-peak-guard.sh
+bash claude/test-deepseek-auto-toggle.sh
 ```
 
 The OpenCode selftest covers weekday boundaries, the two windows, weekends, the Friday-to-Monday
 boundary, `continue` and `block` modes, de-duplication, subagent refusal, tool blocking, replay
 after the transition, a queue persisted across a restart, and stale-entry expiry. The Claude
-selftest stubs `date` and covers the peak/off-peak/weekend boundaries, the override, direct and
+selftests stub `date`/`DEEPSEEK_TOGGLE_NOW` and cover the guard, the provider toggle, direct and
 proxy-fronted routes, and a relocated config directory. Neither touches the live config.
 
 ## Notes
@@ -159,3 +262,5 @@ proxy-fronted routes, and a relocated config directory. Neither touches the live
 - The Claude guard's known gap is unchanged: its `grep` does not resolve `${VAR}` placeholders in
   the overlay's declared `ANTHROPIC_BASE_URL`, so a placeholder-declared route is not recognized
   (fails closed — the prompt passes).
+- The Claude scripts are installed from a plugin bundle, so editing `claude/` needs a
+  `/plugin marketplace update` + reinstall (there is no `--force`).

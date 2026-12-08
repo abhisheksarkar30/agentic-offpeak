@@ -23,3 +23,6 @@ jobs:
       - name: Claude guard selftest
         # Stubs `date` and a throwaway CLAUDE_CONFIG_DIR; no live config touched.
         run: bash claude/test-peak-guard.sh
+      - name: Claude provider-toggle selftest
+        # Throwaway HOME/CLAUDE_CONFIG_DIR; pins the clock with DEEPSEEK_TOGGLE_NOW.
+        run: bash claude/test-deepseek-auto-toggle.sh
