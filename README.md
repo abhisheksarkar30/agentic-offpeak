@@ -3,11 +3,14 @@
 One repository for DeepSeek peak-pricing behaviour, across Claude Code and OpenCode.
 
 - **OpenCode** — a prompt that arrives at peak is **queued** and replayed automatically when the
-  window closes (the default); `"onPeak": "block"` rejects it instead.
+  window closes (the default); `"onPeak": "block"` rejects it instead. A turn whose tool call was
+  refused at peak is resumed automatically when the window closes, unless `resumeInterrupted`
+  is `false`.
 - **Claude Code prompt guard** — a `UserPromptSubmit` hook blocks the prompt at peak. Claude Code
   has no typed prompt-replay API, so this adapter is block-only.
 - **Claude Code provider auto-toggle** — a `SessionStart` hook moves the machine between DeepSeek
-  and a Claude Pro subscription by schedule, so peak hours are never billed at 2x.
+  and a Claude Pro subscription by schedule, so the next launch uses Claude Pro when the overlay
+  owns the route; a route the overlay cannot remove, or work already in flight, can still bill at peak.
 - Notifications are platform-specific: OpenCode uses `osascript`/`notify-send` (macOS/Linux); the
   Claude Code side ships a Windows toast. Windows OpenCode has no toast yet.
 
@@ -50,8 +53,8 @@ Each surface asks a different question, and an unknown answer diverges on purpos
 | Surface | Rule | Unknown session |
 | --- | --- | --- |
 | Claude Code prompt guard | `ANTHROPIC_BASE_URL` contains `deepseek`, or equals exactly what `~/.claude/.deepseek-env.json` declares (a literal value — it does not resolve `${VAR}`, see Notes) | passes — the guard **fails open**, so a non-DeepSeek route is never blocked |
-| Claude Code provider toggle | `ANTHROPIC_BASE_URL` contains `deepseek`, or equals exactly what `~/.claude/.deepseek-env.json` declares after resolving `${VAR}` placeholders | a route it cannot verify (`unverifiable`: missing/invalid overlay, no declared base URL, or an unresolved placeholder) is never trusted as Pro — at peak it removes the overlay-owned keys and the bearer token (plus any overlay-owned `apiKeyHelper`), and says so; off-peak it declines the switch and leaves the current route in place |
-| OpenCode plugin | any provider in the session's parent chain is in `providers` (default `["deepseek","opencode-go"]`); an empty `providers` guards every provider, and a chain with no resolvable provider is guarded (fail closed) | an unknown session is **rejected** (fails closed — never queued); a resolvable top-level session whose provider is unknown is **queued** in `continue` mode and **rejected** in `block` mode — an unresolved provider may still be billed |
+| Claude Code provider toggle | `ANTHROPIC_BASE_URL` contains `deepseek`, or equals exactly what `~/.claude/.deepseek-env.json` declares after resolving `${VAR}` placeholders | a route it cannot verify (`unverifiable`: the overlay is missing/invalid, declares no base URL, or has an unresolved placeholder, and the installed base URL does not itself contain `deepseek`) is never trusted as Pro — at peak, a missing/invalid overlay clears the whole `env` block and `apiKeyHelper` (the toggle cannot tell which keys are its own), while a readable overlay with no concrete base URL removes the overlay-owned keys and the bearer token (plus any overlay-owned `apiKeyHelper`); both are reported. Off-peak an `unverifiable` route declines the switch and stays in place; a readable overlay on a known `deepseek` route restores its absent keys, and no installed route means the overlay is installed (subject to the `${VAR}` refusal) |
+| OpenCode plugin | any provider in the session chain is in `providers` (default `["deepseek","opencode-go"]`); an empty `providers` guards every provider, and a chain with no resolvable provider — or with a parent that cannot be read — is guarded (fail closed) | an unknown session is **rejected** (fails closed — never queued); a resolvable top-level session whose provider is unknown is **queued** in `continue` mode and **rejected** in `block` mode — an unresolved provider may still be billed |
 
 `.provider-override` is matched case-insensitively on both sides, and both hooks follow
 `CLAUDE_CONFIG_DIR` when it relocates the config directory.
@@ -69,9 +72,12 @@ Point OpenCode at this repository (no copying):
 }
 ```
 
-Then `/reload`. The first load posts one "guard active" notification so you can see it is armed;
-after that it is silent until a window opens or closes. No `node` on PATH is required: the plugin
-runs inside OpenCode and shells out to `osascript` (macOS) or `notify-send` (Linux).
+Then `/reload`. The first load announces itself — "DeepSeek off-peak guard active" off-peak, or
+"DeepSeek peak pricing: ON" if you load inside a window — then it notifies on each window
+transition; a load that drains queued work with no transition posts "Queued prompts resumed", and
+peak "paused"/"queued" notices are throttled to one per 5 minutes each. No `node` on PATH is
+required: the plugin runs inside OpenCode and shells out to `osascript` (macOS) or
+`notify-send` (Linux).
 
 ## Install — Claude Code
 
@@ -85,7 +91,7 @@ prompt guard. The guard only applies when the session actually targets DeepSeek:
 `ANTHROPIC_BASE_URL` names DeepSeek, or matches exactly what `~/.claude/.deepseek-env.json`
 declares (a literal value, not `${VAR}`-resolved; this recognizes a local-proxy-fronted route such
 as `deepseek-lens`).
-`~/.claude/.provider-override` containing `deepseek` makes the guard step aside entirely.
+`~/.claude/.provider-override` set to exactly `deepseek` makes the guard step aside entirely.
 
 `claude/deepseek-peak-notify.ps1` + `.vbs` are **not** Claude hooks. They are a Windows toast on
 transitions, meant to run from Task Scheduler every 5 minutes whether Claude Code is open or not.
@@ -100,14 +106,20 @@ schedule:
   uses the Claude Pro subscription when the overlay owns the installed route. If the overlay
   declares no `ANTHROPIC_BASE_URL`, that route is not the toggle's to remove, so the installed base
   URL is left in place and the hook says so instead of claiming a switch it did not make. For a
-  route the overlay cannot verify (no declared base URL, an unresolved `${VAR}`, or a
-  missing/invalid overlay), the peak run removes the overlay-owned keys and the bearer token
-  (plus any overlay-owned `apiKeyHelper`) and reports it, per the detection table above.
-- **Off-peak** — that overlay is restored, so the next launch uses DeepSeek. Restoration is
-  per-key: an overlay key that is absent from `settings.json` is installed even when the installed
-  route already points at DeepSeek (e.g. a key you added to the overlay after the first run, or a
-  machine that was already on DeepSeek when the overlay was set up), while a value you edited by
-  hand on a key the overlay already installed is left untouched.
+  route the overlay cannot verify (no declared base URL or an unresolved `${VAR}`), the peak run
+  removes the overlay-owned keys and the bearer token (plus any overlay-owned `apiKeyHelper`) and
+  reports it, per the detection table above. A missing/invalid overlay is blunter: the whole `env`
+  block and `apiKeyHelper` are cleared, because the toggle cannot tell which keys are its own.
+- **Off-peak** — that overlay is restored, so the next launch uses DeepSeek. A missing/invalid
+  overlay, or a readable overlay whose installed route it cannot verify (the URL contains no
+  `deepseek`, and the overlay declares no concrete base URL to match), declines the switch and
+  leaves any installed route in place; a readable overlay on a route that already names `deepseek`
+  restores any absent overlay keys, and with no installed route the overlay is installed (unless a
+  `${VAR}` in it cannot be resolved).
+  Restoration is per-key: an overlay key that is absent from `settings.json` is installed even when
+  the installed route already points at DeepSeek (e.g. a key you added to the overlay after the
+  first run, or a machine that was already on DeepSeek when the overlay was set up), while a value
+  you edited by hand on a key the overlay already installed is left untouched.
 
 It only affects the **next** launch: env vars are read once at process start, so a running session
 is never mutated under itself. It owns exactly what the overlay names — the `env` keys it merges
@@ -219,37 +231,56 @@ where you copied `deepseek-key.ps1`, and the absolute `apiKeyHelper` path inside
 - **At peak, a new prompt (default `onPeak: "continue"`)** — the prompt is refused at admission,
   written to `queue.json`, and the session gets a synthetic message explaining that it will run at
   the resume time. When the window closes the plugin submits it again through
-  `session.prompt()`, preserving text, file attachments, agent/skill mentions and metadata, and
-  always replaying with `delivery: "queue"` (see below). Nothing is sent to the provider while
-  queued.
+  `session.prompt()`, preserving text, file attachments, agent/skill mentions and metadata (up to
+  4 KB; a larger metadata object is dropped), and always replaying with `delivery: "queue"` (see
+  below). Nothing is sent to the provider while queued.
 - **At peak, a new prompt (`onPeak: "block"`)** — rejected with a message naming the window and
   the resume time, as before. Nothing is queued.
 - **A turn already running at peak** — `blockTools` defaults to `false` in `continue` mode, so the
   turn is allowed to finish instead of dying on a refused tool call. In `block` mode it defaults
-  to `true`: the next tool call is refused, which stops the turn instead of billing at 2x.
+  to `true`: the next tool call is refused, which stops the turn instead of billing at 2x. The
+  stopped turn is recorded and, when the window closes, resumed with a synthetic "continue"
+  message (`resumeInterrupted`, default `true`). Only a top-level turn is resumed; a subagent
+  turn is left to its conductor, which is itself recorded when its own next tool call is refused.
 - **Transitions** — the 20-second timer drains the queue as soon as the window closes, and a load
-  that happens while already off-peak drains a queue left by a previous run. One notification per
-  transition; the off-peak one reports how many prompts resumed.
-- **Subagents** — a child prompt or tool call at peak is refused, never queued: replaying a
-  subagent dispatch without its conductor is unsafe. The session chain is checked (up to 8 levels), so a
-  local-model worker under a DeepSeek conductor is still guarded.
+  that happens while already off-peak drains work left by a previous run (queued prompts and
+  interrupted turns). Every transition posts one notification, as do the throttled peak
+  "paused"/"queued" notices and a "Queued prompts resumed" notice when a load drains work with no
+  transition; the off-peak one reports how many items resumed.
+- **Subagents** — a child prompt on a guarded chain at peak is refused, and a child tool call at
+  peak is refused when `blockTools` is on; neither is ever queued, because replaying a subagent dispatch
+  without its conductor is unsafe. The session chain is checked (up to 8 levels), so a local-model
+  worker under a DeepSeek conductor is still guarded. A parent that cannot be read leaves the chain
+  unknown, so the session is refused at peak instead of trusted on a partial provider set.
 
 ## Replay semantics and limits
 
 Replay is best-effort, not exactly-once:
 
-- The `prompt` hook has no typed rejection API, so the prompt is refused (the client sees an
-  error) *and* queued. Retrying the same prompt is de-duplicated by session + text.
+- The `prompt` hook has no typed rejection API, so in `continue` mode the prompt is refused (the
+  client sees an error) *and* queued. Retrying the same prompt is de-duplicated by session + text.
 - Only top-level human prompts are queued. A prompt whose session has a parent, or whose session
   cannot be resolved, is rejected instead.
-- A turn killed by a refused tool call (`blockTools: true`) is **not** replayed. Set
-  `blockTools: false` (the default) if you want in-flight turns to survive the boundary.
+- A turn killed by a refused tool call (`blockTools: true`) is recorded and resumed when the
+  window closes (`resumeInterrupted`, default `true`). The resume is a synthetic message sent with
+  `resume: true` — OpenCode's documented way to add context to the inbox and start the agent
+  without admitting a user prompt — so the model continues from the refused tool call. Only a
+  top-level turn is resumed; a subagent turn is not replayed without its conductor. Set
+  `resumeInterrupted: false` to leave killed turns stopped, or `blockTools: false` to let
+  in-flight turns survive the boundary untouched. Like prompt replay this is best-effort: if you
+  continue the session yourself during the window, the transition may add one extra "continue"
+  turn.
+- Prompt replay and turn resume share the queue file, lock and age limit. One interrupted turn is
+  recorded per session, so repeated tool blocks refresh that entry instead of stacking copies.
 - Queued prompts are replayed with `delivery: "queue"` so they do not steer a turn you are
   running in that session when the window closes.
 - A prompt older than `queueMaxAgeMin` (default 12 hours) is dropped rather than replayed, so a
-  queue left across a weekend does not fire stale work. A failed replay is retried a few times,
-  then dropped.
-- The queue is capped at 50 entries; the oldest are discarded first.
+  queue left across a weekend does not fire stale work. A failed replay is retried up to five
+  times and then dropped; one whose session is gone (not found/deleted/404) is dropped immediately
+  without retry.
+- The queue is capped at 50 entries; the earliest queue positions are discarded first — a retried
+  prompt or refreshed turn keeps its position while updating its timestamp, so position order can
+  differ from age order.
 
 ## OpenCode options
 
@@ -262,6 +293,7 @@ Replay is best-effort, not exactly-once:
         "onPeak": "continue",
         "providers": ["deepseek", "opencode-go"],
         "blockTools": false,
+        "resumeInterrupted": true,
         "queueMaxAgeMin": 720,
         "notify": true,
         "sound": "Glass",
@@ -276,8 +308,9 @@ Replay is best-effort, not exactly-once:
 | --- | --- | --- |
 | `onPeak` | `"continue"` | `"continue"` queues a rejected prompt and replays it at off-peak; `"block"` rejects it and never replays. |
 | `providers` | `["deepseek","opencode-go"]` | Provider IDs to guard. An empty array guards every provider. A provider that cannot be resolved is guarded (fail closed). |
-| `blockTools` | `true` in `block` mode, `false` in `continue` mode | Refuse the next tool call when a turn crosses into peak. A refused tool call kills the turn and is not replayable. |
-| `queueMaxAgeMin` | `720` | Drop queued prompts older than this many minutes. `0` disables expiry. |
+| `blockTools` | `true` in `block` mode, `false` in `continue` mode | Refuse the next tool call while peak is active. The killed turn is recorded for the off-peak resume. |
+| `resumeInterrupted` | `true` | Resume a turn killed by `blockTools` when the window closes. `false` leaves interrupted turns stopped. |
+| `queueMaxAgeMin` | `720` | Drop queued prompts and interrupted turns older than this many minutes. `0` disables expiry. |
 | `notify` | `true` | Desktop notifications. |
 | `sound` | `"Glass"` | macOS sound name; `""` is silent. |
 | `stateDir` | `<home>/.config/opencode/offpeak` | Holds `state.json`, `queue.json`, `queue.lock` and `offpeak.log`. The default resolves under `os.homedir()`; a supplied path is used verbatim and must be absolute — `~` is **not** expanded. |
@@ -294,8 +327,10 @@ bash claude/test-deepseek-auto-toggle.sh
 ```
 
 The OpenCode selftest covers weekday boundaries, the two windows, weekends, the Friday-to-Monday
-boundary, `continue` and `block` modes, de-duplication, subagent refusal, tool blocking, replay
-after the transition, a queue persisted across a restart, and stale-entry expiry. The Claude
+boundary, `continue` and `block` modes, de-duplication, subagent refusal, a failed parent lookup
+failing closed, tool blocking, replay after the transition, resuming a turn killed by a refused
+tool call, `resumeInterrupted: false`, a queue and interrupted turn persisted across a restart,
+and stale-entry expiry. The Claude
 selftests stub `date`/`DEEPSEEK_TOGGLE_NOW` and cover the guard, the provider toggle, direct and
 proxy-fronted routes, partial/array overlays, the unverified-route messages, and a relocated config
 directory. Neither touches the live config.

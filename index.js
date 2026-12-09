@@ -13,8 +13,12 @@
 //               an empty array guards every provider
 //   blockTools  refuse the next tool call of an already-running turn at peak. Defaults to
 //               true in "block" mode and false in "continue" mode: a refused tool call kills
-//               the turn and cannot be replayed, so "continue" lets in-flight work finish.
-//   queueMaxAgeMin  drop queued prompts older than this many minutes (default 720 = 12h)
+//               the turn, so "continue" lets in-flight work finish.
+//   resumeInterrupted  resume a turn that blockTools killed, once the window closes (default
+//               true). The resumed turn continues from the refused tool call. Set false to
+//               leave interrupted turns stopped.
+//   queueMaxAgeMin  drop queued prompts and interrupted turns older than this many minutes
+//               (default 720 = 12h; 0 disables expiry)
 //   notify      desktop notifications (default true)
 //   sound       macOS notification sound (default "Glass"; "" for silent)
 //   stateDir    where state.json, queue.json, queue.lock and offpeak.log live
@@ -26,8 +30,11 @@
 //
 // Replay is best-effort, not exactly-once: the prompt hook has no typed rejection API, so a
 // queued prompt is re-submitted through ctx.session.prompt() after the transition. Only
-// top-level (human) prompts are queued -- a subagent dispatch is rejected because replaying it
-// without its conductor is unsafe. A turn killed by blockTools is never replayed.
+// top-level (human) prompts are queued -- a guarded subagent dispatch is rejected because
+// replaying it without its conductor is unsafe. A turn killed by blockTools is recorded
+// separately and resumed with a synthetic message sent with resume:true, which re-enters the
+// inbox and wakes the agent without admitting a user prompt. Only a top-level turn is resumed;
+// a subagent turn is left to its conductor.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,6 +49,10 @@ const DEFAULT_QUEUE_MAX_AGE_MIN = 12 * 60;
 const MAX_QUEUE_ENTRIES = 50;
 const MAX_REPLAY_ATTEMPTS = 5;
 const LOCK_STALE_MS = 60_000;
+const RESUME_TEXT =
+  "Off-peak guard: DeepSeek peak pricing has ended. Resume the task you were working on " +
+  "when the peak window interrupted your tool call, and continue from where you left off. " +
+  "If the task is already complete, stop and report the result.";
 
 function nowDate() {
   const forced = process.env.OFFPEAK_NOW;
@@ -71,6 +82,8 @@ function normalizeOptions(raw) {
     sound: raw?.sound === "" ? "" : typeof raw?.sound === "string" ? raw.sound : "Glass",
     stateDir,
     logEnabled: raw?.log !== false,
+    resumeInterrupted:
+      typeof raw?.resumeInterrupted === "boolean" ? raw.resumeInterrupted : true,
     queueMaxAgeMin:
       typeof raw?.queueMaxAgeMin === "number" && raw.queueMaxAgeMin >= 0
         ? raw.queueMaxAgeMin
@@ -123,16 +136,21 @@ export default {
     };
 
     // ------------------------------------------------------------ replay queue
-    // queue.json holds prompts rejected at peak. It is written by the prompt hook and drained
-    // by the transition tick (or at load when the window already closed while OpenCode was
-    // shut). A lock file keeps two plugin instances from replaying the same entry.
+    // queue.json holds prompts rejected at peak plus turns killed by blockTools. It is written
+    // by the prompt/tool hooks and drained by the transition tick (or at load when the window
+    // already closed while OpenCode was shut). A lock file keeps two plugin instances from
+    // replaying the same entry. Prompt entries carry text; resume entries carry only a session
+    // and are replayed with a synthetic "continue" that restarts the interrupted agent turn.
     const readQueue = () => {
       try {
         const parsed = JSON.parse(fs.readFileSync(queueFile, "utf8"));
         const entries = Array.isArray(parsed) ? parsed : parsed?.entries;
         if (!Array.isArray(entries)) return [];
         return entries.filter(
-          (e) => e && typeof e.sessionID === "string" && typeof e.text === "string",
+          (e) =>
+            e &&
+            typeof e.sessionID === "string" &&
+            (e.kind === "resume" || typeof e.text === "string"),
         );
       } catch {
         return [];
@@ -230,7 +248,9 @@ export default {
       const key = entry.sessionID + "\u0000" + entry.text;
       const write = () => {
         const entries = readQueue();
-        const index = entries.findIndex((e) => e.sessionID + "\u0000" + e.text === key);
+        const index = entries.findIndex(
+          (e) => e.kind !== "resume" && e.sessionID + "\u0000" + e.text === key,
+        );
         const now = Date.now();
         if (index >= 0) {
           // Keep fields the retry omitted (a client may resend only the text) instead of
@@ -241,6 +261,7 @@ export default {
           entries[index] = { ...entries[index], ...defined, at: now };
         } else {
           entries.push({
+            kind: "prompt",
             ...entry,
             id: `q_${now}_${Math.random().toString(36).slice(2, 8)}`,
             at: now,
@@ -251,6 +272,35 @@ export default {
       };
       if (!writeQueueLocked(write)) {
         log(`queue write skipped session=${entry.sessionID}: lock held`);
+      }
+    };
+
+    // A turn killed by a refused tool call is resumed, not replayed as a prompt: the session
+    // already owns the work, so one entry per session is enough. A later block (e.g. the user
+    // continues by hand during the window and is stopped again) refreshes the same entry.
+    const enqueueResume = (sessionID, providers) => {
+      const write = () => {
+        const entries = readQueue();
+        const index = entries.findIndex((e) => e.kind === "resume" && e.sessionID === sessionID);
+        const now = Date.now();
+        if (index >= 0) {
+          entries[index] = { ...entries[index], providers, at: now };
+        } else {
+          entries.push({
+            kind: "resume",
+            sessionID,
+            providers,
+            id: `q_${now}_${Math.random().toString(36).slice(2, 8)}`,
+            at: now,
+            attempts: 0,
+          });
+        }
+        writeQueue(entries);
+      };
+      if (!writeQueueLocked(write)) {
+        log(`resume queue write skipped session=${sessionID}: lock held`);
+      } else {
+        log(`queued turn resume session=${sessionID} providers=${providers || "?"}`);
       }
     };
 
@@ -283,39 +333,57 @@ export default {
         let failed = 0;
         const retry = [];
         for (const entry of send) {
+          const isResume = entry.kind === "resume";
+          const label = isResume ? "interrupted turn" : "queued prompt";
           if ((Number(entry.attempts) || 0) >= MAX_REPLAY_ATTEMPTS) {
             dropped++;
-            log(`dropped queued prompt session=${entry.sessionID} after ${MAX_REPLAY_ATTEMPTS} attempts`);
+            log(`dropped ${label} session=${entry.sessionID} after ${MAX_REPLAY_ATTEMPTS} attempts`);
             continue;
           }
           try {
-            await ctx.session.prompt({
-              sessionID: entry.sessionID,
-              text: entry.text,
-              ...(Array.isArray(entry.files) && entry.files.length ? { files: entry.files } : {}),
-              ...(Array.isArray(entry.agents) && entry.agents.length ? { agents: entry.agents } : {}),
-              ...(Array.isArray(entry.skills) && entry.skills.length ? { skills: entry.skills } : {}),
-              metadata: { ...(entry.metadata || {}), offpeakReplay: true },
-              // Queue rather than steer: the user may be working in that session by now.
-              delivery: "queue",
-            });
+            if (isResume) {
+              // resume:true wakes the session and delivers this as model context; no user
+              // prompt is admitted, so the prompt hook cannot re-queue it.
+              await ctx.session.synthetic({
+                sessionID: entry.sessionID,
+                text: RESUME_TEXT,
+                resume: true,
+                // Queue rather than steer: the user may be working in that session by now.
+                delivery: "queue",
+                metadata: { offpeakResume: true },
+              });
+            } else {
+              await ctx.session.prompt({
+                sessionID: entry.sessionID,
+                text: entry.text,
+                ...(Array.isArray(entry.files) && entry.files.length ? { files: entry.files } : {}),
+                ...(Array.isArray(entry.agents) && entry.agents.length ? { agents: entry.agents } : {}),
+                ...(Array.isArray(entry.skills) && entry.skills.length ? { skills: entry.skills } : {}),
+                metadata: { ...(entry.metadata || {}), offpeakReplay: true },
+                // Queue rather than steer: the user may be working in that session by now.
+                delivery: "queue",
+              });
+            }
             replayed++;
-            log(`replayed queued prompt session=${entry.sessionID} age=${Math.round((Date.now() - (Number(entry.at) || Date.now())) / 60000)}m`);
+            log(
+              `${isResume ? "resumed" : "replayed"} ${label} session=${entry.sessionID} ` +
+                `age=${Math.round((Date.now() - (Number(entry.at) || Date.now())) / 60000)}m`,
+            );
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             if (/not found|deleted|404|no such session/i.test(message)) {
               dropped++;
-              log(`dropped queued prompt session=${entry.sessionID}: ${message}`);
+              log(`dropped ${label} session=${entry.sessionID}: ${message}`);
             } else {
               failed++;
               retry.push({ ...entry, attempts: (Number(entry.attempts) || 0) + 1, lastError: message });
-              log(`replay failed session=${entry.sessionID}: ${message}`);
+              log(`replay failed ${label} session=${entry.sessionID}: ${message}`);
             }
           }
         }
         if (retry.length) {
           if (!writeQueueLocked(() => writeQueue([...readQueue(), ...retry]))) {
-            log(`retry re-add skipped: lock held (${retry.length} prompt(s))`);
+            log(`retry re-add skipped: lock held (${retry.length} item(s))`);
           }
         }
         if (replayed || dropped) {
@@ -327,8 +395,9 @@ export default {
       }
     };
 
-    // Announce transitions only. The first run announces itself so the user can see the
-    // guard is armed; after that a repeated tick or a duplicate plugin load stays quiet.
+    // Announce transitions and load-time queue work. The first run announces itself so the
+    // user can see the guard is armed; after that a repeated tick or a duplicate plugin load
+    // stays quiet.
     const summary = (result) => {
       const bits = [];
       if (result.replayed) bits.push(`${result.replayed} resumed`);
@@ -388,8 +457,9 @@ export default {
     if (typeof timer.unref === "function") timer.unref();
 
     // Session model lookups are cheap but sit in front of every prompt and tool call.
-    // Walk the whole parent chain: a subagent can run a different model than its conductor
-    // (the cross-review agents do), and either one being price-guarded must pause the work.
+    // Walk the whole session chain (the session and its parents): a subagent can run a different
+    // model than its conductor (the cross-review agents do), and either one being price-guarded
+    // must pause the work.
     const sessions = new Map();
     const sessionInfo = async (sessionID) => {
       if (!sessionID) return null;
@@ -411,8 +481,12 @@ export default {
           try {
             current = await ctx.session.get({ sessionID: parentID });
           } catch {
-            break;
+            // A parent that cannot be read leaves parentage and billing unknown. Returning
+            // the partial chain would let an unguarded child under a guarded ancestor run at
+            // 2x, so treat the whole session as unresolved (guarded(null) fails closed).
+            return null;
           }
+          if (!current) return null;
         }
         const info = {
           providerIDs: [...providerIDs],
@@ -456,6 +530,10 @@ export default {
       `Paused: DeepSeek peak pricing is active (${PEAK_TEXT}), where API rates are 2x off-peak. ` +
       `Blocking ends at ${formatUtc(next)} (${formatLocal(next)}). ` +
       `Set OPENCODE_OFFPEAK_DISABLE=1 to override.`;
+
+    const toolBlockReason = (next) =>
+      `${blockReason(next)} This turn will resume automatically at ` +
+      `${formatUtc(next)} (${formatLocal(next)}).`;
 
     const queueReason = (next) =>
       `Queued: DeepSeek peak pricing is active (${PEAK_TEXT}), where API rates are 2x off-peak. ` +
@@ -533,16 +611,30 @@ export default {
         const info = await sessionInfo(sessionID);
         if (!guarded(info)) return;
         const next = nextTransition(now);
+        // Record the killed turn so the transition can continue it. A subagent turn is not
+        // resumed on its own (replaying it without its conductor is unsafe); its conductor is
+        // recorded when its own next tool call is refused, and an unresolvable session has no
+        // parentage we can trust either.
+        const resumable = options.resumeInterrupted && info != null && !info.parentID;
+        if (resumable) {
+          enqueueResume(sessionID, info.providerIDs.join(",") || "?");
+        } else if (options.resumeInterrupted) {
+          log(
+            `turn resume skipped session=${sessionID}: ` +
+              `${info == null ? "unresolved session" : "subagent"}`,
+          );
+        }
         log(`blocked tool session=${sessionID} providers=${info?.providerIDs.join(",") || "?"}`);
         notifyBlocked(next);
-        throw new Error(blockReason(next));
+        throw new Error(resumable ? toolBlockReason(next) : blockReason(next));
       });
     }
 
     log(
       `loaded: state=${isPeak(nowDate()) ? "peak" : "offpeak"} onPeak=${options.onPeak} ` +
         `providers=${options.providers.join(",") || "*"} blockTools=${options.blockTools} ` +
-        `notify=${options.notifyEnabled} queued=${readQueue().length} disabled=${disabled}`,
+        `resumeInterrupted=${options.resumeInterrupted} notify=${options.notifyEnabled} ` +
+        `queued=${readQueue().length} disabled=${disabled}`,
     );
 
     return () => {

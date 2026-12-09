@@ -37,7 +37,11 @@ function makeCtx(stateDir, sessions, options = {}) {
       hook: async (name, handler) => {
         hooks[name] = handler;
       },
-      get: async ({ sessionID }) => sessions[sessionID] || null,
+      get: async ({ sessionID }) => {
+        const session = sessions[sessionID];
+        if (session?.__throws) throw new Error(`session lookup failed: ${sessionID}`);
+        return session || null;
+      },
       synthetic: async (value) => {
         synthetic.push(value);
         return {};
@@ -96,6 +100,11 @@ const sessions = {
   "s-child-mixed": { model: { providerID: "mac" }, parentID: "s-peak" },
   // A subagent of a local session must keep working.
   "s-child-local": { model: { providerID: "mac" }, parentID: "s-local" },
+  // Parentage that cannot be established must fail closed at peak, even when the child's
+  // own provider is unguarded.
+  "s-parent-throws": { __throws: true },
+  "s-child-unreadable-parent": { model: { providerID: "mac" }, parentID: "s-parent-throws" },
+  "s-child-missing-parent": { model: { providerID: "mac" }, parentID: "s-no-such-parent" },
 };
 
 // A short tick so the transition is observable without waiting the real 20 s.
@@ -181,6 +190,33 @@ process.env.OFFPEAK_TICK_MS = "25";
   fs.rmSync(stateDir, { recursive: true, force: true });
 }
 
+// ------------------------------------------- unknown parentage fails closed
+{
+  const stateDir = mkdtemp();
+  process.env.OFFPEAK_NOW = "2026-11-23T02:00:00Z";
+  const run = makeCtx(stateDir, sessions, { blockTools: true, resumeInterrupted: false });
+  const cleanup = await plugin.setup(run.ctx);
+  await until(() => fs.existsSync(path.join(stateDir, "state.json")));
+
+  // A local child whose parent lookup throws must not be treated as a local-only chain.
+  for (const sessionID of ["s-child-unreadable-parent", "s-child-missing-parent"]) {
+    await assert.rejects(
+      () => run.hooks.prompt({ sessionID, prompt: { text: "orphan work" } }),
+      /Paused:/,
+      `${sessionID} prompt was allowed with an unknown ancestor`,
+    );
+    await assert.rejects(
+      () => run.hooks["execute.before"]({ sessionID }),
+      /Paused:/,
+      `${sessionID} tool call was allowed with an unknown ancestor`,
+    );
+  }
+  assert.equal(readQueue(stateDir).length, 0, "an unresolved-parent session was queued");
+
+  cleanup();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+}
+
 // ---------------------------------------------------------------- block mode
 {
   const stateDir = mkdtemp();
@@ -200,6 +236,31 @@ process.env.OFFPEAK_TICK_MS = "25";
   assert.ok(run.hooks["execute.before"], "block mode did not block tools by default");
   await assert.rejects(() => run.hooks["execute.before"]({ sessionID: "s-peak" }), /Paused:/);
 
+  // The turn that the refused tool call killed is recorded so off-peak can continue it.
+  let queued = readQueue(stateDir);
+  assert.equal(queued.length, 1, "a blocked turn was not queued for resume");
+  assert.equal(queued[0].kind, "resume");
+  assert.equal(queued[0].sessionID, "s-peak");
+
+  // Another block in the same session refreshes the entry instead of stacking a second one.
+  await assert.rejects(() => run.hooks["execute.before"]({ sessionID: "s-peak" }), /Paused:/);
+  assert.equal(readQueue(stateDir).length, 1, "a repeated block stacked a second resume");
+
+  // A subagent turn is not resumed on its own: replaying it without its conductor is unsafe.
+  await assert.rejects(
+    () => run.hooks["execute.before"]({ sessionID: "s-child-mixed" }),
+    /Paused:/,
+  );
+  assert.equal(readQueue(stateDir).length, 1, "a subagent turn was queued for resume");
+
+  // Off-peak: the interrupted turn resumes through a synthetic resume:true message.
+  process.env.OFFPEAK_NOW = "2026-11-23T04:00:05Z";
+  await until(() => readQueue(stateDir).length === 0 && run.synthetic.some((s) => s.resume === true));
+  assert.equal(readQueue(stateDir).length, 0, "the resume queue was not drained");
+  const resumed = run.synthetic.find((s) => s.resume === true);
+  assert.equal(resumed.sessionID, "s-peak", "the wrong session was resumed");
+  assert.match(resumed.text, /peak pricing has ended/);
+
   cleanup();
   fs.rmSync(stateDir, { recursive: true, force: true });
 }
@@ -214,12 +275,56 @@ process.env.OFFPEAK_TICK_MS = "25";
 
   assert.ok(run.hooks["execute.before"], "an explicit blockTools:true did not block tools");
   await assert.rejects(() => run.hooks["execute.before"]({ sessionID: "s-peak" }), /Paused:/);
+  // The killed turn is recorded for resume, separately from prompt replay.
+  assert.equal(
+    readQueue(stateDir).filter((e) => e.kind === "resume").length,
+    1,
+    "a blocked turn in continue mode was not queued for resume",
+  );
   // A prompt still queues: blockTools only governs in-flight turns.
   await assert.rejects(
     () => run.hooks.prompt({ sessionID: "s-peak", prompt: { text: "queued anyway" } }),
     /Queued:/,
   );
-  assert.equal(readQueue(stateDir).length, 1, "blockTools:true changed prompt queuing");
+  assert.equal(readQueue(stateDir).filter((e) => e.kind === "prompt").length, 1, "blockTools:true changed prompt queuing");
+
+  // Off-peak: the turn resumes first, then the queued prompt is replayed.
+  process.env.OFFPEAK_NOW = "2026-11-23T04:00:05Z";
+  await until(
+    () =>
+      readQueue(stateDir).length === 0 &&
+      run.replayed.length === 1 &&
+      run.synthetic.some((s) => s.resume === true),
+  );
+  assert.equal(run.replayed[0].text, "queued anyway", "the queued prompt was not replayed");
+  assert.equal(
+    run.synthetic.find((s) => s.resume === true).sessionID,
+    "s-peak",
+    "the interrupted turn was not resumed for the right session",
+  );
+
+  cleanup();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+}
+
+// ------------------------------------------- resumeInterrupted:false leaves turns stopped
+{
+  const stateDir = mkdtemp();
+  process.env.OFFPEAK_NOW = "2026-11-23T02:00:00Z";
+  const run = makeCtx(stateDir, sessions, { blockTools: true, resumeInterrupted: false });
+  const cleanup = await plugin.setup(run.ctx);
+  await until(() => fs.existsSync(path.join(stateDir, "state.json")));
+
+  await assert.rejects(() => run.hooks["execute.before"]({ sessionID: "s-peak" }), /Paused:/);
+  assert.equal(readQueue(stateDir).length, 0, "resumeInterrupted:false still queued a turn");
+
+  process.env.OFFPEAK_NOW = "2026-11-23T04:00:05Z";
+  await wait(150);
+  assert.equal(
+    run.synthetic.some((s) => s.resume === true),
+    false,
+    "resumeInterrupted:false still resumed the turn",
+  );
 
   cleanup();
   fs.rmSync(stateDir, { recursive: true, force: true });
@@ -248,6 +353,32 @@ process.env.OFFPEAK_TICK_MS = "25";
   fs.rmSync(stateDir, { recursive: true, force: true });
 }
 
+// ------------------------------------------- persisted resume drains on load
+{
+  const stateDir = mkdtemp();
+  fs.writeFileSync(
+    path.join(stateDir, "queue.json"),
+    JSON.stringify({
+      version: 1,
+      entries: [
+        { kind: "resume", id: "q_turn", sessionID: "s-off", at: Date.now() },
+      ],
+    }),
+  );
+  process.env.OFFPEAK_NOW = "2026-11-23T10:05:00Z"; // off-peak on load
+  const run = makeCtx(stateDir, sessions);
+  const cleanup = await plugin.setup(run.ctx);
+  await until(() => run.synthetic.some((s) => s.resume === true));
+  assert.equal(
+    run.synthetic.filter((s) => s.resume === true).length,
+    1,
+    "a persisted interrupted turn did not resume after a restart",
+  );
+  assert.equal(readQueue(stateDir).length, 0, "the persisted resume was not cleared");
+  cleanup();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+}
+
 // -------------------------------------------------- stale entries are dropped
 {
   const stateDir = mkdtemp();
@@ -262,6 +393,12 @@ process.env.OFFPEAK_TICK_MS = "25";
           text: "from days ago",
           at: Date.now() - 13 * 60 * 60_000,
         },
+        {
+          kind: "resume",
+          id: "q_stale_turn",
+          sessionID: "s-peak",
+          at: Date.now() - 13 * 60 * 60_000,
+        },
       ],
     }),
   );
@@ -270,7 +407,12 @@ process.env.OFFPEAK_TICK_MS = "25";
   const cleanup = await plugin.setup(run.ctx);
   await until(() => readQueue(stateDir).length === 0);
   assert.equal(run.replayed.length, 0, "a stale prompt was replayed");
-  assert.equal(readQueue(stateDir).length, 0, "a stale prompt stayed in the queue");
+  assert.equal(
+    run.synthetic.some((s) => s.resume === true),
+    false,
+    "a stale interrupted turn was resumed",
+  );
+  assert.equal(readQueue(stateDir).length, 0, "a stale entry stayed in the queue");
   cleanup();
   fs.rmSync(stateDir, { recursive: true, force: true });
 }
