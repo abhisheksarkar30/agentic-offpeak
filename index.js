@@ -9,8 +9,9 @@
 // Options:
 //   onPeak      "continue" (default) queues a rejected prompt and replays it when the window
 //               closes; "block" rejects it as before and never replays.
-//   providers   provider ids that are price-guarded (default ["deepseek","opencode-go"]);
-//               an empty array guards every provider
+//   models      case-insensitive substrings matched against session model IDs (default
+//               ["deepseek"]); this guards DeepSeek models under any provider without guarding
+//               other models on the same provider. An empty array guards every model.
 //   blockTools  refuse the next tool call of an already-running turn at peak. Defaults to
 //               true in "block" mode and false in "continue" mode: a refused tool call kills
 //               the turn, so "continue" lets in-flight work finish.
@@ -41,7 +42,7 @@ import path from "node:path";
 import { formatLocal, formatUtc, isPeak, nextTransition, PEAK_TEXT } from "./schedule.js";
 import { notify } from "./notify.js";
 
-const DEFAULT_PROVIDERS = ["deepseek", "opencode-go"];
+const DEFAULT_MODELS = ["deepseek"];
 const SESSION_TTL_MS = 30_000;
 const BLOCK_NOTIFY_MS = 5 * 60_000;
 const DEFAULT_TICK_MS = 20_000;
@@ -64,16 +65,14 @@ function nowDate() {
 }
 
 function normalizeOptions(raw) {
-  const providers = Array.isArray(raw?.providers)
-    ? raw.providers.map(String)
-    : DEFAULT_PROVIDERS;
+  const models = Array.isArray(raw?.models) ? raw.models.map(String) : DEFAULT_MODELS;
   const stateDir =
     typeof raw?.stateDir === "string" && raw.stateDir
       ? raw.stateDir
       : path.join(os.homedir(), ".config", "opencode", "offpeak");
   const onPeak = raw?.onPeak === "block" ? "block" : "continue";
   return {
-    providers,
+    models,
     onPeak,
     // A blocked tool call ends the turn and cannot be replayed, so only "block" mode blocks
     // tools by default. An explicit option always wins.
@@ -278,18 +277,18 @@ export default {
     // A turn killed by a refused tool call is resumed, not replayed as a prompt: the session
     // already owns the work, so one entry per session is enough. A later block (e.g. the user
     // continues by hand during the window and is stopped again) refreshes the same entry.
-    const enqueueResume = (sessionID, providers) => {
+    const enqueueResume = (sessionID, models) => {
       const write = () => {
         const entries = readQueue();
         const index = entries.findIndex((e) => e.kind === "resume" && e.sessionID === sessionID);
         const now = Date.now();
         if (index >= 0) {
-          entries[index] = { ...entries[index], providers, at: now };
+          entries[index] = { ...entries[index], models, at: now };
         } else {
           entries.push({
             kind: "resume",
             sessionID,
-            providers,
+            models,
             id: `q_${now}_${Math.random().toString(36).slice(2, 8)}`,
             at: now,
             attempts: 0,
@@ -300,7 +299,7 @@ export default {
       if (!writeQueueLocked(write)) {
         log(`resume queue write skipped session=${sessionID}: lock held`);
       } else {
-        log(`queued turn resume session=${sessionID} providers=${providers || "?"}`);
+        log(`queued turn resume session=${sessionID} models=${models || "?"}`);
       }
     };
 
@@ -471,11 +470,20 @@ export default {
         // is unknown, so reject it (the caller treats null as unresolved) rather
         // than queueing a prompt whose ownership we cannot establish.
         if (!session) return null;
-        const providerIDs = new Set();
+        const modelIDs = new Set();
         let current = session;
         for (let depth = 0; current && depth < 8; depth++) {
-          const provider = current?.model?.providerID || current?.providerID;
-          if (provider) providerIDs.add(provider);
+          // A session stores its model as { id, providerID } (older/other shapes: modelID).
+          // Guarding follows the model, not the provider: a DeepSeek model on opencode-go or
+          // another host is guarded, while a non-DeepSeek model on that host is not.
+          const model =
+            typeof current?.model === "string"
+              ? current.model
+              : current?.model?.id ||
+                current?.model?.modelID ||
+                current?.modelID ||
+                current?.modelId;
+          if (model) modelIDs.add(String(model));
           const parentID = current?.parentID || current?.parent?.id;
           if (!parentID) break;
           try {
@@ -489,7 +497,7 @@ export default {
           if (!current) return null;
         }
         const info = {
-          providerIDs: [...providerIDs],
+          modelIDs: [...modelIDs],
           parentID: session?.parentID || session?.parent?.id,
         };
         sessions.set(sessionID, { at: Date.now(), info });
@@ -500,9 +508,13 @@ export default {
     };
 
     const guarded = (info) => {
-      if (!options.providers.length) return true;
-      if (!info || !info.providerIDs.length) return true; // fail closed: an unknown model may be billed
-      return info.providerIDs.some((id) => options.providers.includes(id));
+      if (!options.models.length) return true;
+      if (!info || !info.modelIDs.length) return true; // fail closed: an unknown model may be billed
+      const patterns = options.models.map((pattern) => pattern.toLowerCase());
+      return info.modelIDs.some((id) => {
+        const lower = id.toLowerCase();
+        return patterns.some((pattern) => lower.includes(pattern));
+      });
     };
 
     let lastBlockNotify = 0;
@@ -560,7 +572,7 @@ export default {
       const canQueue =
         options.onPeak === "continue" && info != null && !info.parentID;
       if (!canQueue) {
-        log(`blocked prompt session=${sessionID} providers=${info?.providerIDs.join(",") || "?"}`);
+        log(`blocked prompt session=${sessionID} models=${info?.modelIDs.join(",") || "?"}`);
         notifyBlocked(next);
         try {
           await ctx.session.synthetic({
@@ -587,7 +599,7 @@ export default {
         skills: Array.isArray(event.prompt?.skills) ? event.prompt.skills : undefined,
         metadata: jsonSafe(event.metadata),
       });
-      log(`queued prompt session=${sessionID} providers=${info.providerIDs.join(",") || "?"}`);
+      log(`queued prompt session=${sessionID} models=${info.modelIDs.join(",") || "?"}`);
       notifyQueued(next);
       try {
         await ctx.session.synthetic({
@@ -617,14 +629,14 @@ export default {
         // parentage we can trust either.
         const resumable = options.resumeInterrupted && info != null && !info.parentID;
         if (resumable) {
-          enqueueResume(sessionID, info.providerIDs.join(",") || "?");
+          enqueueResume(sessionID, info.modelIDs.join(",") || "?");
         } else if (options.resumeInterrupted) {
           log(
             `turn resume skipped session=${sessionID}: ` +
               `${info == null ? "unresolved session" : "subagent"}`,
           );
         }
-        log(`blocked tool session=${sessionID} providers=${info?.providerIDs.join(",") || "?"}`);
+        log(`blocked tool session=${sessionID} models=${info?.modelIDs.join(",") || "?"}`);
         notifyBlocked(next);
         throw new Error(resumable ? toolBlockReason(next) : blockReason(next));
       });
@@ -632,7 +644,7 @@ export default {
 
     log(
       `loaded: state=${isPeak(nowDate()) ? "peak" : "offpeak"} onPeak=${options.onPeak} ` +
-        `providers=${options.providers.join(",") || "*"} blockTools=${options.blockTools} ` +
+        `models=${options.models.join(",") || "*"} blockTools=${options.blockTools} ` +
         `resumeInterrupted=${options.resumeInterrupted} notify=${options.notifyEnabled} ` +
         `queued=${readQueue().length} disabled=${disabled}`,
     );

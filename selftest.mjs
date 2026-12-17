@@ -93,18 +93,35 @@ assert.ok(formatLocal(at("2026-11-24T01:00:00Z")).length > 0);
 // ---------------------------------------------------------------- fixtures
 
 const sessions = {
-  "s-off": { model: { providerID: "opencode-go" } },
-  "s-peak": { model: { providerID: "opencode-go" } },
-  "s-local": { model: { providerID: "mac" } },
+  // DeepSeek models are guarded on every provider, including opencode-go.
+  "s-off": { model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" } },
+  "s-peak": { model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" } },
+  "s-router": { model: { providerID: "openrouter", modelID: "deepseek/deepseek-chat" } },
+  "s-direct": { model: { providerID: "deepseek", id: "deepseek-v4-pro" } },
+  // Other models on the same provider are never guarded, even at peak.
+  "s-go": { model: { providerID: "opencode-go", id: "gpt-5-mini" } },
+  "s-local": { model: { providerID: "mac", id: "qwen3.6-35b-a3b" } },
   // A subagent that runs a local model under a guarded conductor: the chain decides.
-  "s-child-mixed": { model: { providerID: "mac" }, parentID: "s-peak" },
+  "s-child-mixed": {
+    model: { providerID: "mac", id: "qwen3.6-35b-a3b" },
+    parentID: "s-peak",
+  },
   // A subagent of a local session must keep working.
-  "s-child-local": { model: { providerID: "mac" }, parentID: "s-local" },
+  "s-child-local": {
+    model: { providerID: "mac", id: "qwen3.6-35b-a3b" },
+    parentID: "s-local",
+  },
   // Parentage that cannot be established must fail closed at peak, even when the child's
-  // own provider is unguarded.
+  // own model is unguarded.
   "s-parent-throws": { __throws: true },
-  "s-child-unreadable-parent": { model: { providerID: "mac" }, parentID: "s-parent-throws" },
-  "s-child-missing-parent": { model: { providerID: "mac" }, parentID: "s-no-such-parent" },
+  "s-child-unreadable-parent": {
+    model: { providerID: "mac", id: "qwen3.6-35b-a3b" },
+    parentID: "s-parent-throws",
+  },
+  "s-child-missing-parent": {
+    model: { providerID: "mac", id: "qwen3.6-35b-a3b" },
+    parentID: "s-no-such-parent",
+  },
 };
 
 // A short tick so the transition is observable without waiting the real 20 s.
@@ -166,10 +183,11 @@ process.env.OFFPEAK_TICK_MS = "25";
   );
   assert.equal(readQueue(stateDir).length, 1, "an unresolvable session was queued");
 
-  // Local / unguarded providers keep working through peak.
+  // Local / non-DeepSeek providers keep working through peak.
   await run.hooks.prompt({ sessionID: "s-local", prompt: { text: "local" } });
   await run.hooks.prompt({ sessionID: "s-child-local", prompt: { text: "local child" } });
-  assert.equal(readQueue(stateDir).length, 1, "a local prompt was queued");
+  await run.hooks.prompt({ sessionID: "s-go", prompt: { text: "opencode go" } });
+  assert.equal(readQueue(stateDir).length, 1, "a non-DeepSeek prompt was queued");
 
   // continue mode does not block tools by default: an in-flight turn may finish.
   assert.equal(run.hooks["execute.before"], undefined, "continue mode blocked tools by default");
@@ -185,6 +203,38 @@ process.env.OFFPEAK_TICK_MS = "25";
   assert.deepEqual(replay.files, [{ uri: "file:///project/a.txt" }]);
   assert.equal(replay.delivery, "queue", "replay should queue rather than steer");
   assert.equal(replay.metadata.offpeakReplay, true, "replay is not marked, so it can requeue");
+
+  cleanup();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+}
+
+// ------------------------------------------- guard follows the model, not the provider
+{
+  const stateDir = mkdtemp();
+  process.env.OFFPEAK_NOW = "2026-11-23T02:00:00Z";
+  const run = makeCtx(stateDir, sessions, { onPeak: "block", resumeInterrupted: false });
+  const cleanup = await plugin.setup(run.ctx);
+  await until(() => fs.existsSync(path.join(stateDir, "state.json")));
+
+  // DeepSeek models are guarded on opencode-go, OpenRouter and DeepSeek itself.
+  for (const sessionID of ["s-peak", "s-router", "s-direct"]) {
+    await assert.rejects(
+      () => run.hooks.prompt({ sessionID, prompt: { text: "deepseek work" } }),
+      /Paused:/,
+      `${sessionID} DeepSeek model was not guarded`,
+    );
+    await assert.rejects(
+      () => run.hooks["execute.before"]({ sessionID }),
+      /Paused:/,
+      `${sessionID} DeepSeek model tool call was not blocked`,
+    );
+  }
+  // Non-DeepSeek models on the same provider pass prompt and tool checks at peak.
+  for (const sessionID of ["s-go", "s-local"]) {
+    await run.hooks.prompt({ sessionID, prompt: { text: "other work" } });
+    await run.hooks["execute.before"]({ sessionID });
+  }
+  assert.equal(readQueue(stateDir).length, 0, "a prompt was queued in block mode");
 
   cleanup();
   fs.rmSync(stateDir, { recursive: true, force: true });
@@ -235,6 +285,16 @@ process.env.OFFPEAK_TICK_MS = "25";
 
   assert.ok(run.hooks["execute.before"], "block mode did not block tools by default");
   await assert.rejects(() => run.hooks["execute.before"]({ sessionID: "s-peak" }), /Paused:/);
+
+  // A non-DeepSeek provider is not queued or interrupted even in block mode.
+  const queuedBeforeGo = readQueue(stateDir).length;
+  await run.hooks.prompt({ sessionID: "s-go", prompt: { text: "opencode go" } });
+  await run.hooks["execute.before"]({ sessionID: "s-go" });
+  assert.equal(
+    readQueue(stateDir).length,
+    queuedBeforeGo,
+    "a non-DeepSeek session was affected by block mode",
+  );
 
   // The turn that the refused tool call killed is recorded so off-peak can continue it.
   let queued = readQueue(stateDir);

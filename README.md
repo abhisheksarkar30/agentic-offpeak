@@ -54,7 +54,7 @@ Each surface asks a different question, and an unknown answer diverges on purpos
 | --- | --- | --- |
 | Claude Code prompt guard | `ANTHROPIC_BASE_URL` contains `deepseek`, or equals exactly what `~/.claude/.deepseek-env.json` declares (a literal value — it does not resolve `${VAR}`, see Notes) | passes — the guard **fails open**, so a non-DeepSeek route is never blocked |
 | Claude Code provider toggle | `ANTHROPIC_BASE_URL` contains `deepseek`, or equals exactly what `~/.claude/.deepseek-env.json` declares after resolving `${VAR}` placeholders | a route it cannot verify (`unverifiable`: the overlay is missing/invalid, declares no base URL, or has an unresolved placeholder, and the installed base URL does not itself contain `deepseek`) is never trusted as Pro — at peak, a missing/invalid overlay clears the whole `env` block and `apiKeyHelper` (the toggle cannot tell which keys are its own), while a readable overlay with no concrete base URL removes the overlay-owned keys and the bearer token (plus any overlay-owned `apiKeyHelper`); both are reported. Off-peak an `unverifiable` route declines the switch and stays in place; a readable overlay on a known `deepseek` route restores its absent keys, and no installed route means the overlay is installed (subject to the `${VAR}` refusal) |
-| OpenCode plugin | any provider in the session chain is in `providers` (default `["deepseek","opencode-go"]`); an empty `providers` guards every provider, and a chain with no resolvable provider — or with a parent that cannot be read — is guarded (fail closed) | an unknown session is **rejected** (fails closed — never queued); a resolvable top-level session whose provider is unknown is **queued** in `continue` mode and **rejected** in `block` mode — an unresolved provider may still be billed |
+| OpenCode plugin | any model in the session chain has a model ID matching `models` (default `["deepseek"]`, a case-insensitive substring — so DeepSeek models on `opencode-go` or any other provider are guarded, while non-DeepSeek models on those providers are not); an empty `models` guards every model, and a chain with no resolvable model — or with a parent that cannot be read — is guarded (fail closed) | an unknown session is **rejected** (fails closed — never queued); a resolvable top-level session whose model is unknown is **queued** in `continue` mode and **rejected** in `block` mode — an unresolved model may still be billed |
 
 `.provider-override` is matched case-insensitively on both sides, and both hooks follow
 `CLAUDE_CONFIG_DIR` when it relocates the config directory.
@@ -251,7 +251,7 @@ where you copied `deepseek-key.ps1`, and the absolute `apiKeyHelper` path inside
   peak is refused when `blockTools` is on; neither is ever queued, because replaying a subagent dispatch
   without its conductor is unsafe. The session chain is checked (up to 8 levels), so a local-model
   worker under a DeepSeek conductor is still guarded. A parent that cannot be read leaves the chain
-  unknown, so the session is refused at peak instead of trusted on a partial provider set.
+  unknown, so the session is refused at peak instead of trusted on a partial model set.
 
 ## Replay semantics and limits
 
@@ -291,7 +291,7 @@ Replay is best-effort, not exactly-once:
       "package": "/path/to/agentic-offpeak",
       "options": {
         "onPeak": "continue",
-        "providers": ["deepseek", "opencode-go"],
+        "models": ["deepseek"],
         "blockTools": false,
         "resumeInterrupted": true,
         "queueMaxAgeMin": 720,
@@ -307,7 +307,7 @@ Replay is best-effort, not exactly-once:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `onPeak` | `"continue"` | `"continue"` queues a rejected prompt and replays it at off-peak; `"block"` rejects it and never replays. |
-| `providers` | `["deepseek","opencode-go"]` | Provider IDs to guard. An empty array guards every provider. A provider that cannot be resolved is guarded (fail closed). |
+| `models` | `["deepseek"]` | Case-insensitive substrings matched against session model IDs, regardless of provider. An empty array guards every model. A model that cannot be resolved is guarded (fail closed). |
 | `blockTools` | `true` in `block` mode, `false` in `continue` mode | Refuse the next tool call while peak is active. The killed turn is recorded for the off-peak resume. |
 | `resumeInterrupted` | `true` | Resume a turn killed by `blockTools` when the window closes. `false` leaves interrupted turns stopped. |
 | `queueMaxAgeMin` | `720` | Drop queued prompts and interrupted turns older than this many minutes. `0` disables expiry. |
@@ -327,8 +327,10 @@ bash claude/test-deepseek-auto-toggle.sh
 ```
 
 The OpenCode selftest covers weekday boundaries, the two windows, weekends, the Friday-to-Monday
-boundary, `continue` and `block` modes, de-duplication, subagent refusal, a failed parent lookup
-failing closed, tool blocking, replay after the transition, resuming a turn killed by a refused
+boundary, `continue` and `block` modes, de-duplication, model-vs-provider matching (DeepSeek
+models guarded under any provider, other models on the same provider left alone), subagent
+refusal, a failed parent lookup failing closed, tool blocking, replay after the transition,
+resuming a turn killed by a refused
 tool call, `resumeInterrupted: false`, a queue and interrupted turn persisted across a restart,
 and stale-entry expiry. The Claude
 selftests stub `date`/`DEEPSEEK_TOGGLE_NOW` and cover the guard, the provider toggle, direct and
